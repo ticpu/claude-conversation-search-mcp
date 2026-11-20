@@ -1,0 +1,19 @@
+# Socket activation of the index service. An MCP server connecting here
+# starts claude-conversation-search-index.service, which receives this socket
+# as its one passed descriptor and answers each connection with one byte once
+# it holds the index locks. Each MCP server keeps its connection open as a
+# lease; the service exits once none has been open for its idle grace, and
+# the next connection starts it again. The CLI never connects.
+#
+# The path is the one service_socket_path() in src/shared/lock.rs derives
+# from $XDG_RUNTIME_DIR, which is %t in the user manager.
+[Unit]
+Description=Claude conversation search index writer socket
+
+[Socket]
+ListenStream=%t/claude-conversation-search/index.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

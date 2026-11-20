@@ -1,23 +1,38 @@
 //! `install` and `uninstall`: the MCP registration plus the index service.
 //!
-//! The unit source is packaging/claude-conversation-search-index.service,
-//! compiled in. Two layouts:
+//! The service is two units compiled in from packaging/: the socket
+//! claude-conversation-search-index.socket, enabled under sockets.target, and
+//! the .service it activates, which has no [Install] section of its own.
+//! Two layouts:
 //!
 //! - Packaged: the running binary is /usr/bin/claude-conversation-search and
-//!   the package shipped the unit in /usr/lib/systemd/user/. Install only
-//!   enables it, after removing a unit an earlier self-managed install wrote
-//!   under the user's config dir, which would otherwise override the
-//!   packaged one.
-//! - Self-managed: any other binary path. Install renders the unit with that
-//!   path into $XDG_CONFIG_HOME/systemd/user/.
+//!   the package shipped both units in /usr/lib/systemd/user/. Install only
+//!   enables the socket, after removing units an earlier self-managed install
+//!   wrote under the user's config dir, which would otherwise override the
+//!   packaged ones.
+//! - Self-managed: any other binary path. Install renders both units into
+//!   $XDG_CONFIG_HOME/systemd/user/: the service with that path substituted,
+//!   the socket with only the marker line added.
 //!
 //! A rendered unit starts with a marker comment. Uninstall deletes a user
 //! unit only when it carries the marker, so a unit the user wrote by hand is
 //! never removed.
 //!
-//! The unit keeps ConditionFileIsExecutable on its binary: once the binary is
-//! removed, systemd skips the unit and leaves it inactive instead of looping
-//! it through restarts into a failed state.
+//! The order of systemctl calls is fixed in `install_calls` and
+//! `uninstall_calls`. Install reloads, then runs `disable --now` on the
+//! service before `enable --now` on the socket: systemd refuses to start a
+//! socket whose service is already active, and this also takes a unit an
+//! older install enabled under default.target off it. Nothing runs after
+//! install until an MCP server connects. Uninstall runs `disable --now` on
+//! both units, removes the marked files, then reloads.
+//!
+//! `install --standalone` writes `<index dir>/service-notice-off`, which
+//! silences the MCP server's notice that the service is not running; an
+//! install with the service removes it.
+//!
+//! The service keeps ConditionFileIsExecutable on its binary: once the binary
+//! is removed, systemd skips the unit and leaves it inactive instead of
+//! looping it through restarts into a failed state.
 //!
 //! When `systemctl --user` cannot reach a user manager, install warns and
 //! finishes as standalone: the MCP registration already succeeded and is

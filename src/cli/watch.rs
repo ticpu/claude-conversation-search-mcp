@@ -1,4 +1,5 @@
-//! `index watch`: the long-lived sole writer of the search index.
+//! `index watch`: the sole writer of the search index while any MCP server
+//! uses it.
 //!
 //! Tantivy only lands a merge while the IndexWriter that scheduled it is
 //! alive; dropping the writer kills its segment updater. A writer opened per
@@ -10,8 +11,36 @@
 //! processes see indexer.lock held and act as readers: the CLI skips its
 //! inline auto-index, the MCP server hides its reindex tool. Both locks are
 //! retried with backoff for a few seconds at startup, so a restart racing a
-//! short-lived inline writer does not fail. It refuses to run with
-//! `locking.enabled: false`, since nothing would then keep a second writer out.
+//! short-lived inline writer does not fail.
+//!
+//! Activation: claude-conversation-search-index.socket starts the unit when
+//! an MCP server connects, and passes its listening AF_UNIX socket as the one
+//! LISTEN_FDS descriptor. Each MCP server keeps its connection open as a
+//! lease. Once both locks are held, every accepted connection gets one
+//! `LEASE_ACK` byte: a bare connect only proves systemd queued it, the byte
+//! proves a writer really runs, and a client that never gets it indexes
+//! inline instead. The accept thread starts before the startup full pass, so
+//! a long pass does not time a client out. A reader thread per lease holds
+//! it until EOF and records the close time.
+//!
+//! Idle exit: once no lease was open for `IDLE_GRACE`, counted from the last
+//! close or from startup (an activation whose client vanished still idles
+//! out), `step` pauses the accept thread, so new connections wait in the
+//! kernel's queue, flushes what is pending, and re-checks the leases: one
+//! accepted before the pause resumes the loop. Otherwise it returns
+//! `IdleExit`; `run` tells systemd it is stopping, waits for the merges and
+//! exits 0 with the locks still held. Restart=on-failure ignores exit 0, and a
+//! connection still queued activates the service again through the socket.
+//! `IDLE_GRACE_ENV` can only shorten the grace; it exists for the process
+//! tests. Started without descriptors (a unit enabled at login while no
+//! socket is active, or a foreground run) there are no leases and it never
+//! idles out.
+//!
+//! Configuration errors, which a restart cannot fix, exit with `EXIT_CONFIG`,
+//! listed in the unit's RestartPreventExitStatus so they do not loop every
+//! RestartSec: `locking.enabled: false` (nothing would keep a second writer
+//! out), indexer.lock held by another `index watch` (two units sharing an
+//! index dir), and more than one passed descriptor.
 //!
 //! Batching: the active session's transcript is appended on every turn, so
 //! flushing per event would commit several times a minute. Changed paths
@@ -29,12 +58,12 @@
 //! rename, and cache-metadata.json is written the same way; a kill loses at
 //! most the uncommitted chunk, which the next startup pass redoes.
 //!
-//! Every failure ends the process with a non-zero status so systemd's
+//! Every other failure ends the process with a non-zero status so systemd's
 //! Restart=on-failure starts it clean: a failed flush (the in-memory metadata
-//! may already claim the files that failed) or a watcher error such as an
-//! exhausted inotify watch limit. The loop's return type is Infallible on
-//! success: on-failure ignores exit 0, so a loop that could return Ok would
-//! leave the index unwatched without a restart.
+//! may already claim the files that failed), a watcher error such as an
+//! exhausted inotify watch limit, or a failed accept. `IdleExit` is the only
+//! way out of the loop that is not an error, and it ends in an explicit
+//! exit 0 after the merges, never by returning from `run`.
 //!
 //! The binary at /proc/self/exe being replaced or deleted, as an upgrade
 //! does, is not a failure: it exits with `EXIT_BINARY_REPLACED`, which the

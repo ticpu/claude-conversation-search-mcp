@@ -21,6 +21,37 @@
 //! notifications/tools/list_changed before the response, so the client
 //! re-lists.
 //!
+//! Lease: `start` connects to the index service's socket under the runtime
+//! dir at once. A connect only proves systemd queued it, so the background
+//! task then waits up to `ACK_TIMEOUT` for the service's acknowledgement
+//! byte. Acknowledged, the stream is kept as a lease, which keeps the service
+//! running, and the inline pass is skipped. No socket, a refused connect, or
+//! no acknowledgement runs the inline pass as if there were no service. Each
+//! request polls a held lease without blocking; EOF means the service went
+//! away (a crash, a restart on a new binary), and the background task
+//! reconnects once, running the inline pass once if that fails too. The lease
+//! only decides whether this server indexes inline: indexer.lock stays the
+//! only source of truth for tools/list, reindex and the staleness note, since
+//! a service started some other way holds it without any lease.
+//!
+//! Service notice, decided once in `start`: it applies on Linux when a user
+//! manager exists (`systemd/` under the runtime dir), the socket could not be
+//! connected, indexer.lock is not held (a service started at login without a
+//! socket must not trigger it), and nothing opts out: neither
+//! `<index dir>/service-notice-off`, which `install --standalone` writes, nor
+//! `index.service_notice: false`. The first time ever, with
+//! `<index dir>/service-notice-shown` absent, the initialize result carries
+//! short instructions, so Claude tells the user, and both that marker and the
+//! runtime one are written. Otherwise the first tool result of each login,
+//! error results included, gets one reminder line appended: its marker,
+//! `claude-conversation-search/service-notice` under the runtime dir, is
+//! created with create_new, so of parallel sessions one shows it. A JSON-RPC
+//! error consumes nothing. Claude Code truncates long server instructions, so
+//! both texts stay short. A marker that cannot be written is logged with its
+//! path and the response goes out regardless. `service-notice-shown` is
+//! wiped with the index, so a `cache clear` or a schema rebuild shows the
+//! instructions once more; `service-notice-off` is kept.
+//!
 //! The engine's per-session message counts are a snapshot of
 //! cache-metadata.json; it is reopened when that file's mtime changes, which
 //! is every commit by whichever process writes the index.

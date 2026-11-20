@@ -4,12 +4,20 @@
 # /usr/bin/claude-conversation-search, so keep that path spelled out wherever
 # the binary is named.
 #
+# No [Install] section: claude-conversation-search-index.socket starts it
+# when an MCP server connects, and it exits 0 by itself once no MCP server
+# held a connection for the idle grace (src/cli/watch.rs). Exit 0 is not
+# restarted under Restart=on-failure.
+#
 # Stopping never waits for the indexer: every file it writes is replaced by
 # rename, so a kill loses at most the batch being indexed.
 #
 # Exit status 75 means the binary was replaced or deleted (EXIT_BINARY_REPLACED
 # in src/cli/watch.rs): a clean exit that is always restarted. RestartSec
 # still delays that restart; systemd has no per-status delay.
+#
+# Exit status 78 is a configuration error a restart cannot fix (EXIT_CONFIG in
+# src/cli/watch.rs); RestartPreventExitStatus keeps it from looping.
 [Unit]
 Description=Claude conversation search index writer
 ConditionFileIsExecutable=/usr/bin/claude-conversation-search
