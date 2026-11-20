@@ -5,16 +5,17 @@
 //! renders as a header with no body; `filter_content` here only trims its
 //! neighbours. Times are local (TZ honoured) with an explicit UTC offset.
 
+use super::local_zone::LocalZone;
 use super::models::SearchResult;
 use super::path_utils::{home_to_tilde, session_jsonl_path, short_uuid};
 use super::terminal::file_hyperlink;
 use super::utils::truncate_content;
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use std::fmt::Display;
 
 /// Date and time to the minute with the UTC offset, in the local timezone.
 pub fn local_stamp(ts: &DateTime<Utc>) -> String {
-    stamp_in(ts, &Local)
+    stamp_in(ts, &LocalZone::local())
 }
 
 fn stamp_in<Tz: TimeZone>(ts: &DateTime<Utc>, tz: &Tz) -> String

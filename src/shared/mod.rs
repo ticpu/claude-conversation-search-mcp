@@ -3,6 +3,7 @@ pub mod cache_stats;
 pub mod config;
 pub mod format;
 pub mod indexer;
+pub mod local_zone;
 pub mod lock;
 pub mod metadata;
 pub mod models;

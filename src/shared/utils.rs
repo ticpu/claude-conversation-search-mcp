@@ -1,10 +1,11 @@
 use super::cache::{CacheManager, IndexProgress};
 use super::config::get_config;
 use super::indexer::{SearchIndexer, WriterThreads};
+use super::local_zone::LocalZone;
 use super::lock::{ExclusiveIndexAccess, clear_index_dir, is_index_busy};
 use super::path_utils::discover_jsonl_files;
 use anyhow::Result;
-use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use std::fs::{self};
 use std::path::{Path, PathBuf};
 use tantivy::directory::error::OpenReadError;
@@ -39,11 +40,11 @@ pub fn explain_index_error(err: anyhow::Error, index_path: &Path) -> anyhow::Err
 /// Parse a date as full ISO 8601 or YYYY-MM-DD. A date-only value means local
 /// midnight (TZ honoured); `--before` stays exclusive of that day.
 pub fn parse_date(s: &str) -> Result<DateTime<Utc>> {
-    parse_date_in(s, &Local)
+    parse_date_in(s, &LocalZone::local())
 }
 
 /// `parse_date` with the zone a date-only value is read in.
-fn parse_date_in<Tz: TimeZone>(s: &str, tz: &Tz) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_date_in<Tz: TimeZone>(s: &str, tz: &Tz) -> Result<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&Utc));
     }

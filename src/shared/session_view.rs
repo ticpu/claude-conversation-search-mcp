@@ -10,6 +10,7 @@
 //! the UTC offset; per-message times are in that same zone.
 
 use super::format::{DisplayOptions, filter_content, local_stamp};
+use super::local_zone::LocalZone;
 use super::models::{ConversationEntry, MessageType, SearchResult};
 use super::parsers::JsonlParser;
 use super::path_utils::{find_session_jsonl, home_to_tilde, session_of_transcript};
@@ -17,7 +18,6 @@ use super::search::SearchEngine;
 use super::terminal::file_hyperlink;
 use super::utils::truncate_content;
 use anyhow::{Context, Result, bail};
-use chrono::Local;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -283,7 +283,7 @@ pub fn render(
             marker,
             entry
                 .timestamp
-                .with_timezone(&Local)
+                .with_timezone(&LocalZone::local())
                 .format("%H:%M:%S"),
             entry
                 .message_type

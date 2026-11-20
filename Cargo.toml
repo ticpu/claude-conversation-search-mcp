@@ -19,7 +19,8 @@ rayon = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "now", "serde"] }
+jiff = "1"
 tokio = { version = "1", features = ["full"] }
 arc-swap = "1.9"
 clap = { version = "4", features = ["derive"] }
