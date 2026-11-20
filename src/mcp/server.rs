@@ -139,7 +139,7 @@ impl McpServer {
         let cache_dir = get_cache_dir()?;
         let job_dir = cache_dir.clone();
         Ok(Self::start(cache_dir, move |indexing| {
-            auto_index(&job_dir, shared::Merges::Abandon, &mut |progress| {
+            auto_index(&job_dir, &mut |progress| {
                 indexing.report(progress);
                 Ok(())
             })

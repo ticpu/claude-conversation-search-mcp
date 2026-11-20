@@ -617,7 +617,7 @@ Task(
             let mut indexer = crate::shared::SearchIndexer::new(&self.cache_dir)?;
             let mut cache = crate::shared::CacheManager::new(&self.cache_dir)?;
             cache.update_full(&mut indexer, all_files, &mut |_| Ok(()))?;
-            shared::finish_writer(indexer, shared::Merges::Wait)?;
+            shared::finish_writer(indexer)?;
             self.reload_engine()?;
             "Full rebuild complete".to_string()
         } else {
@@ -626,7 +626,7 @@ Task(
             let mut cache = crate::shared::CacheManager::new(&self.cache_dir)?;
             let health = cache.quick_health_check(&all_files);
             cache.update_full(&mut indexer, all_files, &mut |_| Ok(()))?;
-            shared::finish_writer(indexer, shared::Merges::Wait)?;
+            shared::finish_writer(indexer)?;
             self.reload_engine()?;
             format!(
                 "Incremental update: {} stale + {} new files reindexed",

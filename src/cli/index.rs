@@ -64,7 +64,7 @@ pub fn rebuild(index_path: &Path) -> Result<()> {
 
     info!("Found {} files to process", all_files.len());
     cache_manager.update_full(&mut indexer, all_files, &mut |_| Ok(()))?;
-    shared::finish_writer(indexer, shared::Merges::Wait)?;
+    shared::finish_writer(indexer)?;
 
     println!("Index rebuild completed successfully.");
     Ok(())

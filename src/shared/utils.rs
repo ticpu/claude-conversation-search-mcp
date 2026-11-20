@@ -101,20 +101,9 @@ pub fn truncate_content(s: &str, max_chars: usize, collapse_whitespace: bool) ->
     }
 }
 
-/// Whether an inline indexer waits for the merges its commits scheduled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Merges {
-    /// Wait, so they land: the writer is about to be dropped, which kills them.
-    Wait,
-    /// Drop the writer at once, abandoning them, to answer sooner.
-    Abandon,
-}
-
-/// Print the merge notice to stderr, then close the writer per `merges`.
-pub fn finish_writer(indexer: SearchIndexer, merges: Merges) -> Result<()> {
-    if merges == Merges::Abandon {
-        return Ok(());
-    }
+/// Print the merge notice to stderr, then close the writer once the merges
+/// its commits scheduled have landed: dropping it earlier kills them.
+pub fn finish_writer(indexer: SearchIndexer) -> Result<()> {
     if let Some(notice) = indexer.merge_notice()? {
         eprintln!("{notice}");
     }
@@ -156,7 +145,6 @@ pub fn open_or_create_indexer(
 
 pub fn auto_index(
     index_path: &Path,
-    merges: Merges,
     on_progress: &mut dyn FnMut(IndexProgress) -> Result<()>,
 ) -> Result<()> {
     let config = get_config();
@@ -184,7 +172,7 @@ pub fn auto_index(
         open_or_create_indexer(index_path, WriterThreads::PerCore)?;
     let all_files = discover_jsonl_files()?;
     cache_manager.update_full(&mut indexer, all_files, on_progress)?;
-    finish_writer(indexer, merges)
+    finish_writer(indexer)
 }
 
 #[cfg(test)]
@@ -208,8 +196,8 @@ mod tests {
 
     /// A backlog of twenty one-file segments, as left by writers dropped before
     /// their merges landed, then one inline update by a writer with the given
-    /// policy, closed per `merges`. Returns the segments a fresh reader sees.
-    fn segments_after_inline_update(no_merge: bool, merges: Merges) -> usize {
+    /// policy, closed. Returns the segments a fresh reader sees.
+    fn segments_after_inline_update(no_merge: bool) -> usize {
         let temp = TempDir::new().unwrap();
         let index_dir = temp
             .path()
@@ -231,7 +219,7 @@ mod tests {
         cache
             .update_incremental(&mut indexer, vec![write_one(temp.path(), 20)])
             .unwrap();
-        finish_writer(indexer, merges).unwrap();
+        finish_writer(indexer).unwrap();
         Index::open_in_dir(&index_dir)
             .unwrap()
             .searchable_segment_ids()
@@ -241,9 +229,9 @@ mod tests {
 
     #[test]
     fn waiting_lands_the_merges_of_an_inline_update() {
-        let merged = segments_after_inline_update(false, Merges::Wait);
+        let merged = segments_after_inline_update(false);
         assert!(merged <= 8, "{merged} segments after waiting on merges");
-        let control = segments_after_inline_update(true, Merges::Wait);
+        let control = segments_after_inline_update(true);
         assert!(control > 8, "control without merges kept {control}");
     }
 }
