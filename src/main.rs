@@ -1,6 +1,8 @@
 mod cli;
 mod mcp;
 mod shared;
+#[cfg(test)]
+mod test_support;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser};

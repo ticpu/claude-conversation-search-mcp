@@ -43,7 +43,7 @@ tantivy_0_22 = { package = "tantivy", version = "0.22" }
 
 [target.'cfg(unix)'.dependencies]
 exec = "0.3"
-nix = { version = "0.32", features = ["term"] }
+nix = { version = "0.32", features = ["term", "poll"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 notify = "8.2"

@@ -70,21 +70,28 @@
 //! unit lists in both SuccessExitStatus and RestartForceExitStatus, so
 //! systemd restarts it on the new binary without recording a failure.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use notify::event::{EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::io::{ErrorKind, Read, Write};
+use std::ops::ControlFlow;
+use std::os::fd::{AsFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tantivy::merge_policy::LogMergePolicy;
-use tracing::debug;
+use tracing::{debug, error};
 
 use crate::shared::{
-    CacheManager, ExclusiveIndexAccess, IndexerLock, SearchIndexer, WriterThreads,
-    discover_jsonl_files_under, get_config, is_index_busy, open_or_create_indexer,
+    CacheManager, ExclusiveIndexAccess, IndexerLock, LEASE_ACK, SearchIndexer, WriterThreads,
+    discover_jsonl_files_under, get_config, indexer_lock_held, is_index_busy,
+    open_or_create_indexer,
 };
 
 /// Deleted documents a segment may carry before a merge rewrites it. Every
@@ -98,6 +105,18 @@ const INDEXING_THREADS: usize = 2;
 /// Backoff between attempts to take the locks at startup, about 5 s in total.
 const LOCK_RETRY_DELAYS_MS: [u64; 6] = [100, 200, 400, 800, 1600, 2000];
 
+/// How long the service outlives its last lease.
+const IDLE_GRACE: Duration = Duration::from_secs(300);
+
+/// Milliseconds replacing `IDLE_GRACE` when shorter; a longer value is ignored.
+pub const IDLE_GRACE_ENV: &str = "CLAUDE_CONVERSATION_SEARCH_IDLE_GRACE_MS";
+
+/// Longest the accept thread sleeps between looks at the listener.
+const ACCEPT_POLL: PollTimeout = PollTimeout::MAX;
+
+/// The accept thread's sleep while paused, with a connection waiting.
+const PAUSED_POLL: Duration = Duration::from_millis(20);
+
 /// The batching and polling periods.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -109,6 +128,8 @@ pub struct Timing {
     pub full_pass_every: Duration,
     /// Longest wait for an event before the timers and the binary are checked.
     pub tick: Duration,
+    /// Exit once no lease was open for this long.
+    pub idle_grace: Duration,
 }
 
 impl Default for Timing {
@@ -118,27 +139,300 @@ impl Default for Timing {
             max_delay: Duration::from_secs(30),
             full_pass_every: Duration::from_secs(3600),
             tick: Duration::from_secs(1),
+            idle_grace: IDLE_GRACE,
         }
+    }
+}
+
+impl Timing {
+    /// The defaults, with the grace shortened by `IDLE_GRACE_ENV` if set.
+    fn from_env() -> Result<Self> {
+        let mut timing = Self::default();
+        if let Some(value) = std::env::var_os(IDLE_GRACE_ENV) {
+            let ms: u64 = value
+                .to_str()
+                .and_then(|v| {
+                    v.parse()
+                        .ok()
+                })
+                .ok_or_else(|| {
+                    anyhow!("{IDLE_GRACE_ENV}={value:?} is not a number of milliseconds")
+                })
+                .context(ConfigError)?;
+            timing.idle_grace = timing
+                .idle_grace
+                .min(Duration::from_millis(ms));
+        }
+        Ok(timing)
     }
 }
 
 /// Exit status after `BinaryReplaced` (EX_TEMPFAIL), named in the unit file.
 pub const EXIT_BINARY_REPLACED: i32 = 75;
 
-/// Run the service on `projects` and the index at `index_path` until a
-/// failure, ending the process with `EXIT_BINARY_REPLACED` on `BinaryReplaced`.
+/// Exit status after a `ConfigError` (EX_CONFIG), named in the unit file.
+pub const EXIT_CONFIG: i32 = 78;
+
+/// Context marking a failure a restart cannot fix.
+#[derive(Debug)]
+pub struct ConfigError;
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "configuration error, not restarting")
+    }
+}
+
+/// No lease was open for the grace: the loop is over.
+#[derive(Debug)]
+pub struct IdleExit;
+
+/// Run the service on `projects` and the index at `index_path`. The process
+/// ends with exit 0 once idle, `EXIT_BINARY_REPLACED` on `BinaryReplaced`,
+/// `EXIT_CONFIG` on a `ConfigError`, and returns any other failure.
 pub fn run(projects: &Path, index_path: &Path) -> Result<Infallible> {
-    let mut watch = IndexWatch::start(projects, index_path, Timing::default())?;
-    loop {
-        if let Err(err) = watch.step() {
-            if err
-                .downcast_ref::<BinaryReplaced>()
-                .is_some()
+    let listener = match passed_listener() {
+        Ok(listener) => listener,
+        Err(err) => return exit_on(err),
+    };
+    let queue = listener
+        .as_ref()
+        .map(UnixListener::try_clone)
+        .transpose()
+        .context("duplicating the passed socket")?;
+    let started = Timing::from_env()
+        .and_then(|timing| IndexWatch::start(projects, index_path, timing, listener));
+    let mut watch = match started {
+        Ok(watch) => watch,
+        Err(err) => {
+            if let Some(queue) = queue
+                && err
+                    .downcast_ref::<ConfigError>()
+                    .is_some()
             {
-                eprintln!("{err:#}");
-                std::process::exit(EXIT_BINARY_REPLACED);
+                refuse_queued(&queue);
             }
-            return Err(err);
+            return exit_on(err);
+        }
+    };
+    drop(queue);
+    loop {
+        match watch.step() {
+            Ok(ControlFlow::Continue(())) => {}
+            Ok(ControlFlow::Break(IdleExit)) => match watch.exit_idle()? {},
+            Err(err) => return exit_on(err),
+        }
+    }
+}
+
+/// End the process with the status the unit gives `err` a meaning for, or
+/// hand it back.
+fn exit_on(err: anyhow::Error) -> Result<Infallible> {
+    let status = if err
+        .downcast_ref::<BinaryReplaced>()
+        .is_some()
+    {
+        EXIT_BINARY_REPLACED
+    } else if err
+        .downcast_ref::<ConfigError>()
+        .is_some()
+    {
+        EXIT_CONFIG
+    } else {
+        return Err(err);
+    };
+    eprintln!("{err:#}");
+    std::process::exit(status);
+}
+
+/// Close every queued connection unanswered: one left in the queue makes the
+/// socket unit start the service again, whatever status it exits with.
+fn refuse_queued(listener: &UnixListener) {
+    let refused = listener
+        .set_nonblocking(true)
+        .and_then(|()| {
+            loop {
+                match listener.accept() {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+    if let Err(e) = refused {
+        error!("Refusing the connections queued on the passed socket: {e}");
+    }
+}
+
+/// The listening socket systemd passed, if any.
+fn passed_listener() -> Result<Option<UnixListener>> {
+    let mut fds = sd_notify::listen_fds()
+        .context("reading LISTEN_FDS")
+        .context(ConfigError)?;
+    match (fds.len(), fds.next()) {
+        (0, _) => Ok(None),
+        // SAFETY: LISTEN_PID names this process, so the descriptor was passed to
+        // it and nothing else in it owns the descriptor.
+        (1, Some(fd)) => Ok(Some(unsafe { UnixListener::from_raw_fd(fd) })),
+        (n, _) => {
+            Err(anyhow!("{n} descriptors passed, expected the one socket")).context(ConfigError)
+        }
+    }
+}
+
+/// What the accept thread, the lease threads and `step` share.
+struct LeaseState {
+    open: usize,
+    /// When the last lease closed, or the service started.
+    last_close: Instant,
+    paused: bool,
+    failure: Option<std::io::Error>,
+}
+
+/// The leases held on the passed socket.
+struct Leases {
+    listener: UnixListener,
+    state: Mutex<LeaseState>,
+}
+
+impl Leases {
+    fn new(listener: UnixListener) -> Result<Arc<Self>> {
+        listener
+            .set_nonblocking(true)
+            .context("making the passed socket non-blocking")?;
+        Ok(Arc::new(Self {
+            listener,
+            state: Mutex::new(LeaseState {
+                open: 0,
+                last_close: Instant::now(),
+                paused: false,
+                failure: None,
+            }),
+        }))
+    }
+
+    /// Every update under the lock is a single field assignment, so a panic in
+    /// another holder cannot leave the state half-written.
+    fn state(&self) -> MutexGuard<'_, LeaseState> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Accept until the listener fails, acknowledging each connection on a
+    /// thread that holds it until EOF.
+    fn accept_loop(self: Arc<Self>) {
+        loop {
+            if let Err(e) = self.wait_for_connection(ACCEPT_POLL) {
+                self.state()
+                    .failure = Some(e);
+                return;
+            }
+            let mut state = self.state();
+            if state.paused {
+                drop(state);
+                std::thread::sleep(PAUSED_POLL);
+                continue;
+            }
+            let stream = match self
+                .listener
+                .accept()
+            {
+                Ok((stream, _)) => stream,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    continue;
+                }
+                Err(e) => {
+                    state.failure = Some(e);
+                    return;
+                }
+            };
+            state.open += 1;
+            drop(state);
+            let leases = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("lease".into())
+                .spawn(move || leases.hold(stream));
+            if let Err(e) = spawned {
+                let mut state = self.state();
+                state.open -= 1;
+                state.failure = Some(e);
+                return;
+            }
+        }
+    }
+
+    /// Whether a connection waits to be accepted, polled for up to `timeout`.
+    fn wait_for_connection(&self, timeout: PollTimeout) -> std::io::Result<bool> {
+        let mut fds = [PollFd::new(
+            self.listener
+                .as_fd(),
+            PollFlags::POLLIN,
+        )];
+        match poll(&mut fds, timeout) {
+            Ok(n) => Ok(n > 0),
+            Err(nix::errno::Errno::EINTR) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Acknowledge `stream`, then hold it until the client closes it.
+    fn hold(&self, mut stream: UnixStream) {
+        let held = stream
+            .set_nonblocking(false)
+            .and_then(|()| stream.write_all(&[LEASE_ACK]))
+            .and_then(|()| {
+                let mut buf = [0u8; 64];
+                while stream.read(&mut buf)? > 0 {}
+                Ok(())
+            });
+        // A client going away, cleanly or not, is how every lease ends.
+        if let Err(e) = held {
+            debug!("lease ended with {e}");
+        }
+        let mut state = self.state();
+        state.open -= 1;
+        state.last_close = Instant::now();
+    }
+
+    /// How long no lease was open, zero while one is.
+    fn idle_for(&self, now: Instant) -> Duration {
+        let state = self.state();
+        if state.open > 0 {
+            return Duration::ZERO;
+        }
+        now.saturating_duration_since(state.last_close)
+    }
+
+    fn pause(&self) {
+        self.state()
+            .paused = true;
+    }
+
+    /// Resume accepting if a lease is open or a connection is queued, and say
+    /// whether it did; otherwise stay paused for the exit.
+    fn resume_if_wanted(&self) -> Result<bool> {
+        let mut state = self.state();
+        let queued = self
+            .wait_for_connection(PollTimeout::ZERO)
+            .context("polling the passed socket")?;
+        if state.open == 0 && !queued {
+            return Ok(false);
+        }
+        state.paused = false;
+        Ok(true)
+    }
+
+    /// The accept thread's failure, once.
+    fn take_failure(&self) -> Result<()> {
+        match self
+            .state()
+            .failure
+            .take()
+        {
+            Some(e) => Err(e).context("accepting on the passed socket"),
+            None => Ok(()),
         }
     }
 }
@@ -223,6 +517,8 @@ pub struct IndexWatch {
     last_event: Instant,
     full_pass_requested: bool,
     last_full_pass: Instant,
+    /// None when started without a passed socket: then it never idles out.
+    leases: Option<Arc<Leases>>,
     // Dropped last: the locks outlive everything that writes under them.
     _watcher: RecommendedWatcher,
     _indexer_lock: IndexerLock,
@@ -243,6 +539,24 @@ fn flush_due(
     })
 }
 
+/// Contention that outlasted the retries is a `ConfigError` when another
+/// `index watch` holds the index: a restart would only collide again.
+fn another_service_is_a_config_error(err: anyhow::Error, index_path: &Path) -> anyhow::Error {
+    if !is_index_busy(&err) {
+        return err;
+    }
+    match indexer_lock_held(index_path) {
+        Ok(true) => err
+            .context("another index watch owns this index")
+            .context(ConfigError),
+        Ok(false) => err,
+        Err(probe) => {
+            error!("Probing indexer.lock for another index watch: {probe:#}");
+            err
+        }
+    }
+}
+
 /// Take a lock, retrying on contention only, with `LOCK_RETRY_DELAYS_MS` backoff.
 fn acquire_with_retry<T>(mut acquire: impl FnMut() -> Result<T>) -> Result<T> {
     for delay in LOCK_RETRY_DELAYS_MS {
@@ -255,20 +569,40 @@ fn acquire_with_retry<T>(mut acquire: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 impl IndexWatch {
-    /// Take the locks, open the index, start watching, signal readiness, then
-    /// bring the index up to date with a full pass.
-    pub fn start(projects: &Path, index_path: &Path, timing: Timing) -> Result<Self> {
+    /// Take the locks, start accepting leases on `listener`, open the index,
+    /// start watching, signal readiness, then bring the index up to date with
+    /// a full pass.
+    pub fn start(
+        projects: &Path,
+        index_path: &Path,
+        timing: Timing,
+        listener: Option<UnixListener>,
+    ) -> Result<Self> {
         if !get_config()
             .locking
             .enabled
         {
-            bail!(
+            return Err(anyhow!(
                 "index watch refuses to run with locking.enabled: false, nothing would keep a second writer out"
-            );
+            ))
+            .context(ConfigError);
         }
-        let index_lock = acquire_with_retry(|| ExclusiveIndexAccess::acquire(index_path))?;
-        let indexer_lock = acquire_with_retry(|| IndexerLock::try_acquire(index_path))?;
+        let index_lock = acquire_with_retry(|| ExclusiveIndexAccess::acquire(index_path))
+            .map_err(|e| another_service_is_a_config_error(e, index_path))?;
+        let indexer_lock = acquire_with_retry(|| IndexerLock::try_acquire(index_path))
+            .map_err(|e| another_service_is_a_config_error(e, index_path))?;
         let exe = RunningExe::current()?;
+        let leases = listener
+            .map(|listener| {
+                let leases = Leases::new(listener)?;
+                let acceptor = leases.clone();
+                std::thread::Builder::new()
+                    .name("accept".into())
+                    .spawn(move || acceptor.accept_loop())
+                    .context("starting the accept thread")?;
+                Ok::<_, anyhow::Error>(leases)
+            })
+            .transpose()?;
 
         let (indexer, cache) =
             open_or_create_indexer(index_path, WriterThreads::Fixed(INDEXING_THREADS))?;
@@ -303,6 +637,7 @@ impl IndexWatch {
             last_event: now,
             full_pass_requested: false,
             last_full_pass: now,
+            leases,
             _watcher: watcher,
             _indexer_lock: indexer_lock,
             _index_lock: index_lock,
@@ -322,8 +657,58 @@ impl IndexWatch {
         Ok(watch)
     }
 
+    /// Wait up to one tick for events, flush or run a full pass if due, then
+    /// break once idle past the grace.
+    pub fn step(&mut self) -> Result<ControlFlow<IdleExit>> {
+        self.follow()?;
+        let Some(leases) = &self.leases else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        leases.take_failure()?;
+        if leases.idle_for(Instant::now())
+            < self
+                .timing
+                .idle_grace
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let leases = leases.clone();
+        leases.pause();
+        if !self
+            .pending
+            .is_empty()
+        {
+            self.flush()?;
+        }
+        if leases.resume_if_wanted()? {
+            return Ok(ControlFlow::Continue(()));
+        }
+        Ok(ControlFlow::Break(IdleExit))
+    }
+
+    /// Tell systemd it is stopping, wait for the merges, and exit 0 with the
+    /// locks still held.
+    fn exit_idle(self) -> Result<Infallible> {
+        let Self {
+            indexer,
+            timing,
+            _indexer_lock,
+            _index_lock,
+            ..
+        } = self;
+        sd_notify::notify(&[sd_notify::NotifyState::Stopping]).context("notifying systemd")?;
+        eprintln!(
+            "no MCP server held a lease for {:?}; exiting once the merges land",
+            timing.idle_grace
+        );
+        indexer
+            .wait_merging()
+            .context("waiting for the merges before the idle exit")?;
+        std::process::exit(0);
+    }
+
     /// Wait up to one tick for events, then flush or run a full pass if due.
-    pub fn step(&mut self) -> Result<()> {
+    fn follow(&mut self) -> Result<()> {
         self.exe
             .check()?;
         match self
@@ -458,6 +843,7 @@ mod tests {
         max_delay: Duration::from_secs(1),
         full_pass_every: Duration::from_secs(3600),
         tick: Duration::from_millis(50),
+        idle_grace: Duration::from_millis(400),
     };
 
     struct Env {
@@ -467,7 +853,10 @@ mod tests {
     }
 
     fn env() -> Env {
-        let temp = TempDir::new().unwrap();
+        env_in(TempDir::new().unwrap(), None)
+    }
+
+    fn env_in(temp: TempDir, listener: Option<UnixListener>) -> Env {
         let projects = temp
             .path()
             .join("projects");
@@ -477,6 +866,7 @@ mod tests {
                 .path()
                 .join("idx"),
             FAST,
+            listener,
         )
         .unwrap();
         Env {
@@ -484,6 +874,127 @@ mod tests {
             projects,
             watch,
         }
+    }
+
+    /// A service accepting leases on a socket in a scratch dir, and that
+    /// socket's path relative to the crate root, short enough for sun_path.
+    fn leased_env(name: &str) -> (Env, PathBuf) {
+        let temp = crate::test_support::scratch_dir(name);
+        let socket = crate::test_support::relative(
+            &temp
+                .path()
+                .join("index.sock"),
+        );
+        let listener = UnixListener::bind(&socket).unwrap();
+        (env_in(temp, Some(listener)), socket)
+    }
+
+    /// Connect a lease and wait for its acknowledgement.
+    fn lease(socket: &Path) -> UnixStream {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut ack = [0u8];
+        stream
+            .read_exact(&mut ack)
+            .unwrap();
+        assert_eq!(ack[0], LEASE_ACK);
+        stream
+    }
+
+    /// Step until the loop breaks, returning how long that took; fails after `limit`.
+    fn step_until_idle(watch: &mut IndexWatch, limit: Duration) -> Duration {
+        let started = Instant::now();
+        loop {
+            if watch
+                .step()
+                .unwrap()
+                .is_break()
+            {
+                return started.elapsed();
+            }
+            assert!(started.elapsed() < limit, "still running after {limit:?}");
+        }
+    }
+
+    /// Step for `period`, failing if the loop breaks.
+    fn step_for(watch: &mut IndexWatch, period: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < period {
+            step(watch);
+        }
+    }
+
+    #[test]
+    fn a_held_lease_keeps_the_service_and_its_close_starts_the_grace() {
+        let (mut env, socket) = leased_env("watch-lease");
+        let held = lease(&socket);
+        step_for(&mut env.watch, FAST.idle_grace * 2);
+
+        drop(held);
+        let took = step_until_idle(&mut env.watch, FAST.idle_grace * 3);
+        assert!(took >= FAST.idle_grace, "exited {took:?} after the close");
+    }
+
+    #[test]
+    fn started_without_a_client_it_still_idles_out() {
+        let (mut env, _socket) = leased_env("watch-noclient");
+        step_until_idle(&mut env.watch, FAST.idle_grace * 3);
+    }
+
+    #[test]
+    fn without_a_passed_socket_it_never_idles_out() {
+        let mut env = env();
+        step_for(&mut env.watch, FAST.idle_grace * 2);
+    }
+
+    #[test]
+    fn a_connection_queued_while_paused_resumes_and_is_acknowledged() {
+        let (env, socket) = leased_env("watch-paused");
+        let leases = env
+            .watch
+            .leases
+            .clone()
+            .unwrap();
+        leases.pause();
+        let mut queued = UnixStream::connect(&socket).unwrap();
+        queued
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut ack = [0u8];
+        assert!(
+            queued
+                .read_exact(&mut ack)
+                .is_err(),
+            "control: no acknowledgement while paused"
+        );
+        assert!(
+            leases
+                .resume_if_wanted()
+                .unwrap()
+        );
+        queued
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        queued
+            .read_exact(&mut ack)
+            .unwrap();
+        assert_eq!(ack[0], LEASE_ACK);
+
+        drop(queued);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while leases.idle_for(Instant::now()) == Duration::ZERO {
+            assert!(Instant::now() < deadline, "the lease never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        leases.pause();
+        assert!(
+            !leases
+                .resume_if_wanted()
+                .unwrap(),
+            "nothing open or queued: stay paused for the exit"
+        );
     }
 
     fn append_line(path: &Path, i: usize) {
@@ -516,10 +1027,19 @@ mod tests {
                     .indexed_entries(path),
                 expected
             );
+            step(watch);
+        }
+    }
+
+    /// One step that must not end the loop.
+    fn step(watch: &mut IndexWatch) {
+        assert!(
             watch
                 .step()
-                .unwrap();
-        }
+                .unwrap()
+                .is_continue(),
+            "idled out"
+        );
     }
 
     #[test]
@@ -611,9 +1131,7 @@ mod tests {
             .is_ok()
         {}
         for _ in 0..5 {
-            env.watch
-                .step()
-                .unwrap();
+            step(&mut env.watch);
         }
         assert_eq!(
             env.watch
@@ -626,9 +1144,7 @@ mod tests {
         env.watch
             .handle_event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)))
             .unwrap();
-        env.watch
-            .step()
-            .unwrap();
+        step(&mut env.watch);
         assert_eq!(
             env.watch
                 .cache
@@ -687,9 +1203,34 @@ mod tests {
                 .path()
                 .join("idx"),
             FAST,
+            None,
         )
         .err()
         .unwrap();
         assert!(is_index_busy(&err), "{err:#}");
+        assert!(
+            err.downcast_ref::<ConfigError>()
+                .is_some(),
+            "a restart would collide again: {err:#}"
+        );
+    }
+
+    #[test]
+    fn contention_without_another_service_is_not_a_config_error() {
+        let temp = TempDir::new().unwrap();
+        let index = temp
+            .path()
+            .join("idx");
+        let _inline_writer = ExclusiveIndexAccess::acquire(&index).unwrap();
+        let err = ExclusiveIndexAccess::acquire(&index)
+            .map_err(|e| another_service_is_a_config_error(e, &index))
+            .err()
+            .unwrap();
+        assert!(is_index_busy(&err), "{err:#}");
+        assert!(
+            err.downcast_ref::<ConfigError>()
+                .is_none(),
+            "{err:#}"
+        );
     }
 }

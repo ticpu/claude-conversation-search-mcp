@@ -168,15 +168,20 @@ impl ExclusiveIndexAccess {
             Ok(lock) => Ok(Self { _lock: lock }),
             Err(e) if is_index_busy(&e) && service_running(index_path) => Err(e.context(format!(
                 "the index service owns the index; stop it first with \
-                 `systemctl --user stop {SERVICE_UNIT}`"
+                 `systemctl --user stop {SERVICE_UNIT}.socket {SERVICE_UNIT}.service` \
+                 (the socket would start it again) and afterwards \
+                 `systemctl --user start {SERVICE_UNIT}.socket`"
             ))),
             Err(e) => Err(e),
         }
     }
 }
 
-/// The systemd user unit running `index watch`.
+/// The systemd user units running `index watch`, without their suffix.
 pub const SERVICE_UNIT: &str = "claude-conversation-search-index";
+
+/// The byte the index service sends a lease once it holds the index locks.
+pub const LEASE_ACK: u8 = b'+';
 
 /// The service marker of the index at `index_path`. Never overridden by config.
 pub fn indexer_lock_path(index_path: &Path) -> PathBuf {

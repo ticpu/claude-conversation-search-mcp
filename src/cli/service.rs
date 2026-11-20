@@ -315,6 +315,12 @@ mod tests {
     }
 
     #[test]
+    fn shipped_unit_does_not_restart_on_a_configuration_error() {
+        let status = crate::cli::watch::EXIT_CONFIG;
+        assert!(SHIPPED.contains(&format!("\nRestartPreventExitStatus={status}\n")));
+    }
+
+    #[test]
     fn a_path_systemd_would_split_is_refused() {
         assert!(render_unit(Path::new("/home/u/my bin/ccs")).is_err());
         assert!(render_unit(Path::new("relative/ccs")).is_err());

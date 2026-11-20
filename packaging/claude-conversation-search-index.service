@@ -29,6 +29,7 @@ Restart=on-failure
 RestartSec=10
 SuccessExitStatus=75
 RestartForceExitStatus=75
+RestartPreventExitStatus=78
 TimeoutStopSec=5
 Nice=10
 IOSchedulingClass=best-effort
