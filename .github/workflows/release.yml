@@ -63,10 +63,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact_name: claude-conversation-search-windows-x86_64.exe
             binary_ext: '.exe'
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: claude-conversation-search-macos-aarch64
-            binary_ext: ''
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
@@ -80,10 +76,6 @@ jobs:
       - name: Build binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Strip binary
-        if: matrix.os != 'windows-latest'
-        run: strip target/${{ matrix.target }}/release/claude-conversation-search
-
       - name: Rename binary
         shell: bash
         run: mv target/${{ matrix.target }}/release/claude-conversation-search${{ matrix.binary_ext }} ${{ matrix.artifact_name }}
@@ -94,11 +86,57 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
 
+  # Cross-built on Linux, so the release does not wait on macOS runner
+  # capacity. zig links against its own libSystem stubs: no Apple SDK.
+  macos-binary:
+    name: Build aarch64-apple-darwin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      # Verifies the tarball's minisign signature; pinned to the zig release
+      # the cross-build was validated with.
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      # The upstream prebuilt release binary, checksum-verified by the action.
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      # Unstripped: rustc strips Apple targets with a tool run after the link,
+      # which can leave the linker's ad-hoc signature stale, and nothing here
+      # verifies one. arm64 macOS refuses to run a binary without a valid one.
+      - name: Build binary
+        run: cargo zigbuild --release --locked --target aarch64-apple-darwin
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: 'false'
+
+      - name: Rename binary
+        run: mv target/aarch64-apple-darwin/release/claude-conversation-search claude-conversation-search-macos-aarch64
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: claude-conversation-search-macos-aarch64
+          path: claude-conversation-search-macos-aarch64
+          if-no-files-found: error
+
   release:
     name: Create Release
     needs:
       - linux-binaries
       - other-binaries
+      - macos-binary
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -154,5 +192,7 @@ jobs:
             The Linux binaries and the `.deb` packages are built on Debian 10 (glibc 2.28), so they run on Debian 10+, Ubuntu 18.10+, RHEL 8+ and anything newer.
 
             Debian and Ubuntu users can track releases through the apt archive at apt.ticpu.net instead of downloading a .deb: add the keyring and source once, per the [install instructions](https://github.com/ticpu/claude-conversation-search-mcp#quick-start), and `apt-get upgrade` carries every later release.
+
+            The macOS binary is cross-built on Linux and shipped unstripped, with the linker's ad-hoc code signature.
 
             Release assets are signed; each has a detached `.asc` alongside it.
