@@ -60,6 +60,8 @@ impl IndexFields {
 pub enum WriterThreads {
     /// Tantivy's default: one per core up to its cap, fewer if the heap is small.
     PerCore,
+    /// Only the index service (Linux) and the tests pin a thread count.
+    #[cfg(any(target_os = "linux", test))]
     Fixed(usize),
 }
 
@@ -68,6 +70,7 @@ impl WriterThreads {
         let heap = get_config().get_writer_heap_size();
         Ok(match self {
             Self::PerCore => index.writer(heap)?,
+            #[cfg(any(target_os = "linux", test))]
             Self::Fixed(threads) => index.writer_with_num_threads(threads, heap)?,
         })
     }
