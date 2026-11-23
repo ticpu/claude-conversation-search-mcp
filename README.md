@@ -77,7 +77,7 @@ echo 'deb [signed-by=/usr/share/keyrings/ticpu-archive-keyring.gpg] https://apt.
 sudo apt update && sudo apt install claude-conversation-search
 ```
 
-The package ships the binary, bash/zsh/fish completions and the [index service](#index-service) as a systemd user unit, which it does not enable. Registering the MCP server with Claude Code and enabling the service stay a user action — run `claude-conversation-search install` afterwards.
+The package ships the binary, bash/zsh/fish completions and the [index service](#index-service) as systemd user units (a socket and its service), which it does not enable. Registering the MCP server with Claude Code and enabling the socket stay a user action — run `claude-conversation-search install` afterwards.
 
 ### One-Line Install
 
@@ -87,7 +87,7 @@ cd claude-conversation-search-mcp
 cargo run --release -- install
 ```
 
-The installer registers the binary with Claude Code MCP and, on Linux, enables and starts the [index service](#index-service); `install --standalone` registers only. `claude-conversation-search uninstall` undoes both.
+The installer registers the binary with Claude Code MCP and, on Linux, enables the [index service](#index-service)'s socket; `install --standalone` registers only and turns off the notice about the service. `claude-conversation-search uninstall` undoes both.
 
 Verify: `claude mcp list` should show `claude-conversation-search`.
 
@@ -151,23 +151,34 @@ name the command that stops it.
 Tantivy only completes a segment merge while the writer that started it is still open. A writer
 opened per command closes right after its commit, so without a long-lived writer segments
 accumulate and every search gets slower and hungrier. On Linux, `install` therefore sets up
-`claude-conversation-search index watch` as the systemd user unit
-`claude-conversation-search-index`. It keeps the index open, follows `~/.claude/projects/` with
-inotify, and indexes changes in batches, two seconds after the last change or thirty seconds after
-the oldest pending one. While it runs, the CLI and the MCP server only read: they skip their own
-indexing, and the MCP server hides its `reindex` tool.
+`claude-conversation-search index watch` as the socket-activated systemd user units
+`claude-conversation-search-index.socket` and `.service`. Nothing runs at login: the first MCP
+server to connect to the socket starts the service, each MCP server keeps its connection open for
+its session, and the service exits five minutes after the last one closes. The CLI never starts
+it. While it runs, it keeps the index open, follows `~/.claude/projects/` with inotify, and indexes
+changes in batches, two seconds after the last change or thirty seconds after the oldest pending
+one; the CLI and the MCP server only read: they skip their own indexing, and the MCP server hides
+its `reindex` tool.
 
 ```bash
-systemctl --user status claude-conversation-search-index
+systemctl --user status claude-conversation-search-index.socket claude-conversation-search-index.service
 journalctl --user -u claude-conversation-search-index
-systemctl --user stop claude-conversation-search-index   # before rebuild, vacuum or cache clear
+# before rebuild, vacuum or cache clear; start the socket again afterwards
+systemctl --user stop claude-conversation-search-index.socket claude-conversation-search-index.service
 ```
 
-With the package installed, `install` enables the unit shipped in `/usr/lib/systemd/user/`. Any
-other binary gets a unit naming its path, written to `~/.config/systemd/user/`. The service
-restarts on failure and after the binary is upgraded or replaced, and a removed binary leaves the
-unit inactive. Without the service (`install --standalone`, or not Linux), each command indexes
-inline as before and waits for its merges, printing a line first when there are many to do.
+With the package installed, `install` enables the units shipped in `/usr/lib/systemd/user/`. Any
+other binary gets units naming its path, written to `~/.config/systemd/user/`. Installing over a
+2.0 setup disables its always-on service before enabling the socket. The service restarts on
+failure and after the binary is upgraded or replaced, a configuration error stops it without a
+restart loop, and a removed binary leaves the units inactive. Without the service
+(`install --standalone`, or not Linux), each command indexes inline as before and waits for its
+merges, printing a line first when there are many to do.
+
+On Linux with a systemd user manager, an MCP server that finds the service neither running nor
+reachable says so: the first time ever through its `initialize` instructions, so Claude can tell
+you, then as one line on the first tool result of each login. `install --standalone` or
+`index.service_notice: false` in `config.yaml` turns it off.
 
 ### `claude-conversation-search search <query>`
 Search through your indexed conversations.
@@ -237,8 +248,8 @@ with a non-zero status and an error on stderr if the session has no displayable 
 - `stats [--project <name>]` - Cache and conversation statistics
 - `summary <session_id>` - Summarize a session by piping it to `claude --print --model haiku` in a jailed empty directory
 - `cache info` / `cache clear` - Inspect or clear the on-disk index
-- `install [--project] [--standalone]` - Register this binary as an MCP server with Claude Code (user scope by default) and, on Linux and unless `--standalone`, enable the index service
-- `uninstall [--project]` - Remove the registration and stop, disable and (if `install` wrote it) delete the index service unit; the index stays
+- `install [--project] [--standalone]` - Register this binary as an MCP server with Claude Code (user scope by default) and, on Linux and unless `--standalone`, enable the index service's socket
+- `uninstall [--project]` - Remove the registration and stop, disable and (if `install` wrote them) delete the index service units; the index stays
 - `completions <shell>` - Generate shell completions
 
 ## MCP Integration (Claude Code)
@@ -341,6 +352,7 @@ index:
   enable_tagging: true          # Extract technologies/languages/tools/error tags at index time
   cache_dir: null                # Override the index location (default: OS cache dir)
   claude_dir: null               # Override ~/.claude (default: autodetects ~/.claude, then ~/.config/claude)
+  service_notice: true          # MCP tells Claude when the index service is not set up (Linux)
 
 locking:
   enabled: true                  # `index watch` refuses to run with false
