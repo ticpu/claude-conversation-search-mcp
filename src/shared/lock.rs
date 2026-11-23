@@ -183,6 +183,11 @@ pub const SERVICE_UNIT: &str = "claude-conversation-search-index";
 /// The byte the index service sends a lease once it holds the index locks.
 pub const LEASE_ACK: u8 = b'+';
 
+/// Where the socket unit listens, given the user's runtime dir (`%t`).
+pub fn service_socket_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("claude-conversation-search/index.sock")
+}
+
 /// The service marker of the index at `index_path`. Never overridden by config.
 pub fn indexer_lock_path(index_path: &Path) -> PathBuf {
     index_path.join("indexer.lock")
@@ -297,6 +302,18 @@ mod tests {
         );
         drop(held);
         assert!(!index_lock_held(&index).unwrap());
+    }
+
+    #[test]
+    fn service_socket_path_is_the_units_listen_stream() {
+        const UNIT: &str = include_str!("../../packaging/claude-conversation-search-index.socket");
+        let listen = UNIT
+            .lines()
+            .find_map(|line| line.strip_prefix("ListenStream="))
+            .unwrap();
+        let runtime = Path::new("/run/user/1000");
+        let expected = listen.replace("%t", "/run/user/1000");
+        assert_eq!(service_socket_path(runtime), Path::new(&expected));
     }
 
     #[test]

@@ -236,6 +236,7 @@ impl McpServer {
     /// The lines one input line produces on stdout: a tools/list_changed
     /// notification first when the tool set changed, then the response if any.
     pub(crate) async fn process_line(&mut self, line: &str) -> Result<Vec<String>> {
+        self.renew_lost_lease();
         let mut out = Vec::new();
         if self.take_tools_list_change() {
             out.push(TOOLS_LIST_CHANGED.to_string());
@@ -314,6 +315,8 @@ pub async fn run_mcp_server() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::server::Indexing;
+    use std::sync::Arc;
 
     fn is_notification(line: &str) -> bool {
         serde_json::from_str::<JsonRpcRequest>(line)
@@ -397,7 +400,7 @@ mod tests {
     async fn reindex_follows_the_index_service() {
         let temp = tempfile::TempDir::new().unwrap();
         let index = index_with(temp.path(), Vec::new());
-        let mut server = McpServer::start(index.clone(), |_| Ok(()));
+        let mut server = McpServer::start(index.clone(), None, Arc::new(|_: &Indexing| Ok(())));
         let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
 
         let out = server
@@ -436,7 +439,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let first = write_session(temp.path(), "sess-a");
         let index = index_with(temp.path(), vec![first]);
-        let mut server = McpServer::start(index.clone(), |_| Ok(()));
+        let mut server = McpServer::start(index.clone(), None, Arc::new(|_: &Indexing| Ok(())));
 
         // Another process indexes a new session; mtime granularity needs a tick.
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -474,7 +477,11 @@ mod tests {
     #[tokio::test]
     async fn ping_answers_an_empty_result() {
         let temp = tempfile::TempDir::new().unwrap();
-        let mut server = McpServer::start(index_with(temp.path(), Vec::new()), |_| Ok(()));
+        let mut server = McpServer::start(
+            index_with(temp.path(), Vec::new()),
+            None,
+            Arc::new(|_: &Indexing| Ok(())),
+        );
         let out = server
             .process_line(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#)
             .await

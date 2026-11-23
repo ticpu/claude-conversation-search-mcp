@@ -26,10 +26,15 @@
 //! task then waits up to `ACK_TIMEOUT` for the service's acknowledgement
 //! byte. Acknowledged, the stream is kept as a lease, which keeps the service
 //! running, and the inline pass is skipped. No socket, a refused connect, or
-//! no acknowledgement runs the inline pass as if there were no service. Each
-//! request polls a held lease without blocking; EOF means the service went
-//! away (a crash, a restart on a new binary), and the background task
-//! reconnects once, running the inline pass once if that fails too. The lease
+//! no acknowledgement runs the inline pass as if there were no service. A
+//! connection still unanswered at the timeout is kept as the lease all the
+//! same: the service may be waiting for merges before an idle exit with it
+//! queued, and that queued connection is what starts the service again;
+//! dropping it would leave this session with no service and its inline pass
+//! skipped on the busy index.lock. Each request, between background runs,
+//! polls the lease without blocking; EOF means the service went away (a
+//! crash, a restart on a new binary), and the background task reconnects
+//! once, running the inline pass once if that fails too. The lease
 //! only decides whether this server indexes inline: indexer.lock stays the
 //! only source of truth for tools/list, reindex and the staleness note, since
 //! a service started some other way holds it without any lease.
@@ -59,15 +64,19 @@
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
 use serde_json::Value;
+use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tracing::{debug, error};
 
 use super::protocol::{CallToolRequest, tool_err};
 use crate::shared::{
-    self, IndexProgress, SearchEngine, auto_index, get_cache_dir, service_running,
+    self, IndexProgress, LEASE_ACK, SearchEngine, auto_index, get_cache_dir, service_running,
+    service_socket_path,
 };
 
 /// An open engine and the metadata mtime its session counts were read at.
@@ -105,10 +114,202 @@ impl Indexing {
     }
 }
 
+/// Without unix sockets every connect fails, so no lease is ever held.
+#[cfg(not(unix))]
+struct UnixStream(std::convert::Infallible);
+
+#[cfg(not(unix))]
+impl UnixStream {
+    fn connect(_: &Path) -> std::io::Result<Self> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    fn set_read_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+        match self.0 {}
+    }
+
+    fn set_nonblocking(&self, _: bool) -> std::io::Result<()> {
+        match self.0 {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Read for &UnixStream {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        match self.0 {}
+    }
+}
+
+/// How long the background task waits for the index service's acknowledgement.
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The inline indexing pass, run in the background when no service holds a lease.
+pub(crate) type Job = Arc<dyn Fn(&Indexing) -> Result<()> + Send + Sync>;
+
+/// Where the index service listens and how long its acknowledgement may take.
+#[derive(Clone)]
+pub(crate) struct ServiceEndpoint {
+    pub(crate) socket: PathBuf,
+    pub(crate) ack_timeout: Duration,
+}
+
+impl ServiceEndpoint {
+    /// The connection, queued by systemd or accepted by the service, if any.
+    fn connect(&self) -> Option<UnixStream> {
+        match UnixStream::connect(&self.socket) {
+            Ok(stream) => Some(stream),
+            Err(e) => {
+                debug!(
+                    "No index service at {}: {e}",
+                    self.socket
+                        .display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Wait up to `ack_timeout` for the service to acknowledge `stream`.
+    fn answer(&self, stream: UnixStream) -> Answer {
+        let mut ack = [0u8];
+        let acknowledged = match stream
+            .set_read_timeout(Some(self.ack_timeout))
+            .and_then(|()| (&stream).read_exact(&mut ack))
+        {
+            Ok(()) if ack[0] == LEASE_ACK => Ok(true),
+            Ok(()) => Err(std::io::Error::other(format!(
+                "unexpected byte {:#04x}",
+                ack[0]
+            ))),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
+            Err(e) => Err(e),
+        }
+        .and_then(|acknowledged| {
+            stream
+                .set_nonblocking(true)
+                .map(|()| acknowledged)
+        });
+        match acknowledged {
+            Ok(true) => Answer::Acknowledged(stream),
+            Ok(false) => {
+                error!(
+                    "The index service at {} did not acknowledge within {:?}, indexing inline \
+                     and keeping the connection",
+                    self.socket
+                        .display(),
+                    self.ack_timeout
+                );
+                Answer::Pending(stream)
+            }
+            Err(e) => {
+                error!(
+                    "The index service at {} refused the lease, indexing inline: {e}",
+                    self.socket
+                        .display()
+                );
+                Answer::Refused
+            }
+        }
+    }
+}
+
+/// What became of a connection to the index service.
+enum Answer {
+    /// The service holds the index locks: the stream is the lease.
+    Acknowledged(UnixStream),
+    /// Still unanswered after the timeout, as while the service waits for
+    /// merges before an idle exit: kept, since it starts the service again.
+    Pending(UnixStream),
+    Refused,
+}
+
+/// What the background task needs, cloned into each run.
+#[derive(Clone)]
+struct Background {
+    cache_dir: PathBuf,
+    engine: Arc<ArcSwapOption<LoadedEngine>>,
+    indexing: Arc<Indexing>,
+    lease: Arc<ArcSwapOption<UnixStream>>,
+    endpoint: Option<ServiceEndpoint>,
+    job: Job,
+}
+
+impl Background {
+    /// On a blocking thread, keep `connected` as the lease unless the service
+    /// refuses it, run the job unless it acknowledged; then reopen the engine.
+    fn spawn(&self, connected: impl FnOnce() -> Option<UnixStream> + Send + 'static) {
+        self.indexing
+            .running
+            .store(true, Ordering::SeqCst);
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let answer = match (connected(), &this.endpoint) {
+                (Some(stream), Some(endpoint)) => endpoint.answer(stream),
+                _ => Answer::Refused,
+            };
+            let result = match answer {
+                Answer::Acknowledged(stream) => {
+                    this.lease
+                        .store(Some(Arc::new(stream)));
+                    Ok(())
+                }
+                Answer::Pending(stream) => {
+                    this.lease
+                        .store(Some(Arc::new(stream)));
+                    (this.job)(&this.indexing)
+                }
+                Answer::Refused => (this.job)(&this.indexing),
+            }
+            .and_then(|()| {
+                if index_exists(&this.cache_dir) {
+                    this.engine
+                        .store(Some(Arc::new(LoadedEngine::open(&this.cache_dir)?)));
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                error!("Background indexing failed: {e:#}");
+                this.indexing
+                    .failure
+                    .store(Some(Arc::new(e)));
+            }
+            this.indexing
+                .running
+                .store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Whether the held lease, if any, reached EOF or failed; it is dropped then.
+    fn lease_lost(&self) -> bool {
+        let Some(stream) = self
+            .lease
+            .load_full()
+        else {
+            return false;
+        };
+        let mut buf = [0u8; 16];
+        let lost = match (&*stream).read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+            Err(e) => {
+                error!("The lease on the index service failed: {e}");
+                true
+            }
+        };
+        if lost {
+            self.lease
+                .store(None);
+        }
+        lost
+    }
+}
+
 pub struct McpServer {
     pub(crate) cache_dir: PathBuf,
     engine: Arc<ArcSwapOption<LoadedEngine>>,
     indexing: Arc<Indexing>,
+    background: Background,
     /// Whether the service ran when tools/list last answered; None before any.
     advertised_service: Option<bool>,
 }
@@ -138,20 +339,26 @@ impl McpServer {
     pub fn new() -> Result<Self> {
         let cache_dir = get_cache_dir()?;
         let job_dir = cache_dir.clone();
-        Ok(Self::start(cache_dir, move |indexing| {
-            auto_index(&job_dir, &mut |progress| {
-                indexing.report(progress);
-                Ok(())
-            })
-        }))
+        let endpoint = dirs::runtime_dir().map(|runtime| ServiceEndpoint {
+            socket: service_socket_path(&runtime),
+            ack_timeout: ACK_TIMEOUT,
+        });
+        Ok(Self::start(
+            cache_dir,
+            endpoint,
+            Arc::new(move |indexing: &Indexing| {
+                auto_index(&job_dir, &mut |progress| {
+                    indexing.report(progress);
+                    Ok(())
+                })
+            }),
+        ))
     }
 
-    /// Serve the index at `cache_dir`, opening it now if it exists, while `job`
-    /// runs on a blocking thread. Must be called within a tokio runtime.
-    pub(crate) fn start(
-        cache_dir: PathBuf,
-        job: impl FnOnce(&Indexing) -> Result<()> + Send + 'static,
-    ) -> Self {
+    /// Serve the index at `cache_dir`, opening it now if it exists, while the
+    /// background task leases the service at `endpoint` or runs `job`. Must
+    /// be called within a tokio runtime.
+    pub(crate) fn start(cache_dir: PathBuf, endpoint: Option<ServiceEndpoint>, job: Job) -> Self {
         let engine = Arc::new(ArcSwapOption::empty());
         if index_exists(&cache_dir) {
             match LoadedEngine::open(&cache_dir) {
@@ -163,36 +370,48 @@ impl McpServer {
             }
         }
         let indexing = Arc::new(Indexing::default());
-        indexing
-            .running
-            .store(true, Ordering::SeqCst);
-
-        let (task_engine, task_indexing, task_dir) =
-            (engine.clone(), indexing.clone(), cache_dir.clone());
-        tokio::task::spawn_blocking(move || {
-            let result = job(&task_indexing).and_then(|()| {
-                if index_exists(&task_dir) {
-                    task_engine.store(Some(Arc::new(LoadedEngine::open(&task_dir)?)));
-                }
-                Ok(())
-            });
-            if let Err(e) = result {
-                error!("Background indexing failed: {e:#}");
-                task_indexing
-                    .failure
-                    .store(Some(Arc::new(e)));
-            }
-            task_indexing
-                .running
-                .store(false, Ordering::SeqCst);
-        });
+        let connected = endpoint
+            .as_ref()
+            .and_then(ServiceEndpoint::connect);
+        let background = Background {
+            cache_dir: cache_dir.clone(),
+            engine: engine.clone(),
+            indexing: indexing.clone(),
+            lease: Arc::new(ArcSwapOption::empty()),
+            endpoint,
+            job,
+        };
+        background.spawn(move || connected);
 
         Self {
             cache_dir,
             engine,
             indexing,
+            background,
             advertised_service: None,
         }
+    }
+
+    /// On a lost lease, reconnect once in the background, falling back to
+    /// the inline pass.
+    pub(crate) fn renew_lost_lease(&self) {
+        // Polled only between runs, so a loss never starts a second job beside one.
+        if self
+            .indexing
+            .running
+            .load(Ordering::SeqCst)
+            || !self
+                .background
+                .lease_lost()
+        {
+            return;
+        }
+        let endpoint = self
+            .background
+            .endpoint
+            .clone();
+        self.background
+            .spawn(move || endpoint.and_then(|endpoint| endpoint.connect()));
     }
 
     /// The engine to answer a tool call with, or the text of the tool error to
@@ -331,7 +550,7 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -405,15 +624,22 @@ mod tests {
             .join("idx");
         let transcript = write_session(temp.path(), "sess-a");
         let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
         let job_index = index.clone();
-        let mut server = McpServer::start(index.clone(), move |indexing| {
-            indexing.report(IndexProgress {
-                files_done: 3,
-                files_total: 10,
-            });
-            gate.recv()?;
-            build_index(&job_index, vec![transcript])
-        });
+        let mut server = McpServer::start(
+            index.clone(),
+            None,
+            Arc::new(move |indexing: &Indexing| {
+                indexing.report(IndexProgress {
+                    files_done: 3,
+                    files_total: 10,
+                });
+                gate.lock()
+                    .unwrap()
+                    .recv()?;
+                build_index(&job_index, vec![transcript.clone()])
+            }),
+        );
 
         let out = server
             .process_line(r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#)
@@ -457,7 +683,17 @@ mod tests {
             .join("idx");
         build_index(&index, vec![write_session(temp.path(), "sess-a")]).unwrap();
         let (release, gate) = mpsc::channel::<()>();
-        let mut server = McpServer::start(index, move |_| Ok(gate.recv()?));
+        let gate = Mutex::new(gate);
+        let mut server = McpServer::start(
+            index,
+            None,
+            Arc::new(move |_: &Indexing| {
+                Ok(gate
+                    .lock()
+                    .unwrap()
+                    .recv()?)
+            }),
+        );
 
         let (text, is_error) = get_message(&mut server, "sess-a-u").await;
         assert!(!is_error, "{text}");
@@ -469,9 +705,18 @@ mod tests {
 
     /// A server whose background pass on `index` failed with a two-level chain.
     async fn server_after_failed_pass(index: PathBuf) -> McpServer {
-        let server = McpServer::start(index, |_| {
-            Err(anyhow::anyhow!("No space left on device").context("committing chunk"))
-        });
+        let server = McpServer::start(
+            index,
+            None,
+            Arc::new(|_: &Indexing| {
+                Err(anyhow::anyhow!("No space left on device").context("committing chunk"))
+            }),
+        );
+        wait_idle(&server).await;
+        server
+    }
+
+    async fn wait_idle(server: &McpServer) {
         let indexing = server
             .indexing
             .clone();
@@ -481,7 +726,6 @@ mod tests {
                 .load(Ordering::SeqCst)
         })
         .await;
-        server
     }
 
     #[tokio::test]
@@ -522,6 +766,181 @@ mod tests {
                 ),
                 "{text}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    mod lease {
+        use super::*;
+        use crate::test_support::{relative, scratch_dir};
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        /// A server on an empty index whose inline passes are counted, leasing
+        /// at `socket` with a short acknowledgement timeout.
+        fn counted_server(index: PathBuf, socket: PathBuf) -> (McpServer, Arc<AtomicUsize>) {
+            let passes = Arc::new(AtomicUsize::new(0));
+            let counter = passes.clone();
+            let server = McpServer::start(
+                index,
+                Some(ServiceEndpoint {
+                    socket,
+                    ack_timeout: Duration::from_millis(200),
+                }),
+                Arc::new(move |_: &Indexing| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            );
+            (server, passes)
+        }
+
+        /// The next queued connection, acknowledged as the service does;
+        /// panics when none arrives within a few seconds.
+        fn acknowledge(listener: &UnixListener) -> UnixStream {
+            listener
+                .set_nonblocking(true)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no connection to acknowledge");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            stream
+                .write_all(&[LEASE_ACK])
+                .unwrap();
+            stream
+        }
+
+        fn holds_lease(server: &McpServer) -> bool {
+            server
+                .background
+                .lease
+                .load()
+                .is_some()
+        }
+
+        #[tokio::test]
+        async fn without_a_socket_the_pass_runs_inline() {
+            let temp = scratch_dir("lease-none");
+            let socket = relative(
+                &temp
+                    .path()
+                    .join("index.sock"),
+            );
+            let (server, passes) = counted_server(
+                temp.path()
+                    .join("idx"),
+                socket,
+            );
+            wait_idle(&server).await;
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+            assert!(!holds_lease(&server));
+        }
+
+        #[tokio::test]
+        async fn an_acknowledged_lease_skips_the_inline_pass() {
+            let temp = scratch_dir("lease-ack");
+            let socket = relative(
+                &temp
+                    .path()
+                    .join("index.sock"),
+            );
+            let listener = UnixListener::bind(&socket).unwrap();
+            let (mut server, passes) = counted_server(
+                temp.path()
+                    .join("idx"),
+                socket,
+            );
+            let _service_side = acknowledge(&listener);
+            wait_idle(&server).await;
+            assert!(holds_lease(&server));
+
+            server
+                .process_line(PING)
+                .await
+                .unwrap();
+            wait_idle(&server).await;
+            assert_eq!(passes.load(Ordering::SeqCst), 0);
+            assert!(holds_lease(&server), "a live lease is kept");
+        }
+
+        #[tokio::test]
+        async fn an_unacknowledged_connection_indexes_inline_and_is_kept() {
+            let temp = scratch_dir("lease-silent");
+            let socket = relative(
+                &temp
+                    .path()
+                    .join("index.sock"),
+            );
+            // Bound but never accepting: systemd queued it, the service is busy.
+            let listener = UnixListener::bind(&socket).unwrap();
+            let (mut server, passes) = counted_server(
+                temp.path()
+                    .join("idx"),
+                socket,
+            );
+            wait_idle(&server).await;
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+            assert!(holds_lease(&server), "the queued connection is kept");
+
+            // The service comes back and answers the queued connection late.
+            let _service_side = acknowledge(&listener);
+            server
+                .process_line(PING)
+                .await
+                .unwrap();
+            wait_idle(&server).await;
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+            assert!(holds_lease(&server));
+        }
+
+        #[tokio::test]
+        async fn a_lease_lost_mid_session_reconnects_then_indexes_inline() {
+            let temp = scratch_dir("lease-lost");
+            let socket = relative(
+                &temp
+                    .path()
+                    .join("index.sock"),
+            );
+            let listener = UnixListener::bind(&socket).unwrap();
+            let (mut server, passes) = counted_server(
+                temp.path()
+                    .join("idx"),
+                socket.clone(),
+            );
+            drop(acknowledge(&listener));
+            wait_idle(&server).await;
+
+            // The service restarted: the reconnect is acknowledged.
+            server
+                .process_line(PING)
+                .await
+                .unwrap();
+            let service_side = acknowledge(&listener);
+            wait_idle(&server).await;
+            assert_eq!(passes.load(Ordering::SeqCst), 0);
+            assert!(holds_lease(&server));
+
+            // The service is gone for good: the reconnect fails, the pass runs.
+            drop(service_side);
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
+            server
+                .process_line(PING)
+                .await
+                .unwrap();
+            wait_idle(&server).await;
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+            assert!(!holds_lease(&server));
         }
     }
 }
