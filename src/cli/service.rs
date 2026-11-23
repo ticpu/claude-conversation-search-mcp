@@ -147,46 +147,62 @@ mod systemd {
 
     use crate::shared::SERVICE_UNIT;
 
-    const UNIT_SOURCE: &str =
-        include_str!("../../packaging/claude-conversation-search-index.service");
+    /// A unit file compiled in from packaging/.
+    pub(super) struct Unit {
+        pub(super) suffix: &'static str,
+        pub(super) source: &'static str,
+    }
+
+    pub(super) const SERVICE: Unit = Unit {
+        suffix: "service",
+        source: include_str!("../../packaging/claude-conversation-search-index.service"),
+    };
+    pub(super) const SOCKET: Unit = Unit {
+        suffix: "socket",
+        source: include_str!("../../packaging/claude-conversation-search-index.socket"),
+    };
+    const UNITS: [Unit; 2] = [SOCKET, SERVICE];
     const PACKAGED_BIN: &str = "/usr/bin/claude-conversation-search";
     const PACKAGED_UNIT_DIR: &str = "/usr/lib/systemd/user";
     pub(super) const MARKER: &str = "# Written by `claude-conversation-search install`; \
          `claude-conversation-search uninstall` removes it.";
 
-    fn unit_file_name() -> String {
-        format!("{SERVICE_UNIT}.service")
-    }
-
-    fn user_unit_path() -> Result<PathBuf> {
-        let config = dirs::config_dir().context("locating the user config directory")?;
-        Ok(config
-            .join("systemd/user")
-            .join(unit_file_name()))
-    }
-
-    fn packaged_unit_path() -> PathBuf {
-        Path::new(PACKAGED_UNIT_DIR).join(unit_file_name())
-    }
-
-    /// The unit for a binary at `exe`, starting with the marker.
-    pub(super) fn render_unit(exe: &Path) -> Result<String> {
-        let path = exe
-            .to_str()
-            .with_context(|| format!("{} is not UTF-8", exe.display()))?;
-        if !exe.is_absolute()
-            || path.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
-        {
-            bail!(
-                "{path} cannot be written into a unit file unquoted; install the binary under a plain absolute path"
-            );
+    impl Unit {
+        fn name(&self) -> String {
+            format!("{SERVICE_UNIT}.{}", self.suffix)
         }
-        // systemd expands % specifiers in ExecStart and conditions.
-        let escaped = path.replace('%', "%%");
-        Ok(format!(
-            "{MARKER}\n{}",
-            UNIT_SOURCE.replace(PACKAGED_BIN, &escaped)
-        ))
+
+        fn user_path(&self) -> Result<PathBuf> {
+            let config = dirs::config_dir().context("locating the user config directory")?;
+            Ok(config
+                .join("systemd/user")
+                .join(self.name()))
+        }
+
+        fn packaged_path(&self) -> PathBuf {
+            Path::new(PACKAGED_UNIT_DIR).join(self.name())
+        }
+
+        /// This unit for a binary at `exe`, starting with the marker.
+        pub(super) fn render(&self, exe: &Path) -> Result<String> {
+            let path = exe
+                .to_str()
+                .with_context(|| format!("{} is not UTF-8", exe.display()))?;
+            if !exe.is_absolute()
+                || path.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+            {
+                bail!(
+                    "{path} cannot be written into a unit file unquoted; install the binary under a plain absolute path"
+                );
+            }
+            // systemd expands % specifiers in ExecStart and conditions.
+            let escaped = path.replace('%', "%%");
+            Ok(format!(
+                "{MARKER}\n{}",
+                self.source
+                    .replace(PACKAGED_BIN, &escaped)
+            ))
+        }
     }
 
     /// Whether the file at `path` is a unit `install` wrote. Missing reads as no.
@@ -201,10 +217,14 @@ mod systemd {
         }
     }
 
-    fn systemctl(args: &[&str]) -> Result<()> {
+    fn systemctl<S: AsRef<str>>(args: &[S]) -> Result<()> {
+        let args: Vec<&str> = args
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
         let out = Command::new("systemctl")
             .arg("--user")
-            .args(args)
+            .args(&args)
             .output()
             .with_context(|| format!("running systemctl --user {}", args.join(" ")))?;
         if !out
@@ -235,62 +255,126 @@ mod systemd {
             );
             return Ok(());
         }
-        let user_unit = user_unit_path()?;
-        let packaged = exe == Path::new(PACKAGED_BIN) && packaged_unit_path().exists();
+        let packaged = exe == Path::new(PACKAGED_BIN)
+            && UNITS
+                .iter()
+                .all(|unit| {
+                    unit.packaged_path()
+                        .exists()
+                });
+        let mut files = Vec::new();
         if packaged {
-            if written_by_install(&user_unit)? {
-                std::fs::remove_file(&user_unit)
-                    .with_context(|| format!("removing {}", user_unit.display()))?;
-                println!(
-                    "removed {}, which would override the packaged unit",
-                    user_unit.display()
-                );
+            for unit in &UNITS {
+                let user_unit = unit.user_path()?;
+                if written_by_install(&user_unit)? {
+                    remove(&user_unit)?;
+                    println!(
+                        "removed {}, which would override the packaged unit",
+                        user_unit.display()
+                    );
+                }
+                files.push(unit.packaged_path());
             }
         } else {
-            if user_unit.exists() && !written_by_install(&user_unit)? {
-                bail!(
-                    "{} exists and was not written by install; remove it or install with --standalone",
-                    user_unit.display()
-                );
+            for unit in &UNITS {
+                let user_unit = unit.user_path()?;
+                if user_unit.exists() && !written_by_install(&user_unit)? {
+                    bail!(
+                        "{} exists and was not written by install; remove it or install with --standalone",
+                        user_unit.display()
+                    );
+                }
             }
-            let dir = user_unit
-                .parent()
-                .context("unit path has no parent")?;
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-            std::fs::write(&user_unit, render_unit(exe)?)
-                .with_context(|| format!("writing {}", user_unit.display()))?;
-            println!("wrote {}", user_unit.display());
+            for unit in &UNITS {
+                let user_unit = unit.user_path()?;
+                let dir = user_unit
+                    .parent()
+                    .context("unit path has no parent")?;
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+                std::fs::write(&user_unit, unit.render(exe)?)
+                    .with_context(|| format!("writing {}", user_unit.display()))?;
+                files.push(user_unit);
+            }
         }
-        systemctl(&["daemon-reload"])?;
-        systemctl(&["enable", SERVICE_UNIT])?;
-        systemctl(&["restart", SERVICE_UNIT])?;
+        for call in install_calls() {
+            systemctl(&call)?;
+        }
+        for file in &files {
+            println!("using {}", file.display());
+        }
         println!(
-            "enabled and started {SERVICE_UNIT}; `claude-conversation-search uninstall` undoes this"
+            "enabled {}, which starts the service when an MCP server connects; \
+             `claude-conversation-search uninstall` undoes this",
+            SOCKET.name()
         );
         Ok(())
     }
 
+    /// The systemctl calls of install, in order. The service is stopped
+    /// before the socket starts: systemd refuses a socket whose service runs.
+    pub(super) fn install_calls() -> [Vec<String>; 3] {
+        [
+            vec!["daemon-reload".to_string()],
+            vec!["disable".to_string(), "--now".to_string(), SERVICE.name()],
+            vec!["enable".to_string(), "--now".to_string(), SOCKET.name()],
+        ]
+    }
+
+    /// The call that stops and disables `units`, before their files go.
+    pub(super) fn uninstall_call(units: &[&Unit]) -> Vec<String> {
+        ["disable", "--now"]
+            .map(str::to_string)
+            .into_iter()
+            .chain(
+                units
+                    .iter()
+                    .map(|unit| unit.name()),
+            )
+            .collect()
+    }
+
+    fn remove(path: &Path) -> Result<()> {
+        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
+    }
+
     pub(super) fn uninstall() -> Result<()> {
-        let user_unit = user_unit_path()?;
-        let ours = written_by_install(&user_unit)?;
-        let known = ours || user_unit.exists() || packaged_unit_path().exists();
-        if let Some(reason) = user_manager_unavailable() {
-            if ours {
-                std::fs::remove_file(&user_unit)
-                    .with_context(|| format!("removing {}", user_unit.display()))?;
-                println!("removed {}", user_unit.display());
+        let mut ours = Vec::new();
+        let mut known = Vec::new();
+        for unit in &UNITS {
+            let user_unit = unit.user_path()?;
+            if written_by_install(&user_unit)? {
+                ours.push(user_unit.clone());
             }
-            eprintln!("warning: no systemd user manager ({reason}); the service was not stopped");
-            return Ok(());
+            // systemctl disable fails on a unit with no file, such as an older install's socket.
+            if user_unit.exists()
+                || unit
+                    .packaged_path()
+                    .exists()
+            {
+                known.push(unit);
+            }
         }
-        if known {
-            systemctl(&["disable", "--now", SERVICE_UNIT])?;
-            println!("stopped and disabled {SERVICE_UNIT}");
+        let manager = user_manager_unavailable();
+        match &manager {
+            Some(reason) => eprintln!(
+                "warning: no systemd user manager ({reason}); the service was not stopped"
+            ),
+            None if !known.is_empty() => {
+                systemctl(&uninstall_call(&known))?;
+                let names: Vec<String> = known
+                    .iter()
+                    .map(|unit| unit.name())
+                    .collect();
+                println!("stopped and disabled {}", names.join(" "));
+            }
+            None => {}
         }
-        if ours {
-            std::fs::remove_file(&user_unit)
-                .with_context(|| format!("removing {}", user_unit.display()))?;
+        for user_unit in &ours {
+            remove(user_unit)?;
             println!("removed {}", user_unit.display());
+        }
+        if manager.is_none() && !ours.is_empty() {
             systemctl(&["daemon-reload"])?;
         }
         Ok(())
@@ -300,8 +384,10 @@ mod systemd {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::set_service_notice_off;
-    use super::systemd::{MARKER, render_unit, written_by_install};
-    use crate::shared::service_notice_off_path;
+    use super::systemd::{
+        MARKER, SERVICE, SOCKET, install_calls, uninstall_call, written_by_install,
+    };
+    use crate::shared::{SERVICE_UNIT, service_notice_off_path};
     use std::path::Path;
 
     #[test]
@@ -318,11 +404,75 @@ mod tests {
         set_service_notice_off(&index, false).unwrap();
     }
 
-    const SHIPPED: &str = include_str!("../../packaging/claude-conversation-search-index.service");
+    const SHIPPED: &str = SERVICE.source;
+
+    #[test]
+    fn rendered_socket_is_the_shipped_one_marked() {
+        let unit = SOCKET
+            .render(Path::new("/home/u/.local/bin/ccs"))
+            .unwrap();
+        assert_eq!(unit, format!("{MARKER}\n{}", SOCKET.source));
+        assert!(
+            !SOCKET
+                .source
+                .contains(MARKER)
+        );
+    }
+
+    #[test]
+    fn only_the_socket_is_enabled() {
+        assert!(
+            !SHIPPED
+                .lines()
+                .any(|line| line == "[Install]"),
+            "{SHIPPED}"
+        );
+        assert!(
+            SOCKET
+                .source
+                .contains("\n[Install]\nWantedBy=sockets.target\n")
+        );
+    }
+
+    #[test]
+    fn install_stops_the_service_before_starting_the_socket() {
+        let calls = install_calls();
+        let position = |call: &[&str]| {
+            calls
+                .iter()
+                .position(|c| c == call)
+                .unwrap_or_else(|| panic!("{call:?} not in {calls:?}"))
+        };
+        let service = format!("{SERVICE_UNIT}.service");
+        let socket = format!("{SERVICE_UNIT}.socket");
+        let reload = position(&["daemon-reload"]);
+        let stop = position(&["disable", "--now", &service]);
+        let start = position(&["enable", "--now", &socket]);
+        assert!(reload < stop && stop < start, "{calls:?}");
+    }
+
+    #[test]
+    fn uninstall_disables_every_unit_present() {
+        assert_eq!(
+            uninstall_call(&[&SOCKET, &SERVICE]),
+            [
+                "disable".to_string(),
+                "--now".to_string(),
+                format!("{SERVICE_UNIT}.socket"),
+                format!("{SERVICE_UNIT}.service"),
+            ]
+        );
+        assert_eq!(
+            uninstall_call(&[&SERVICE])[2..],
+            [format!("{SERVICE_UNIT}.service")]
+        );
+    }
 
     #[test]
     fn rendered_unit_names_the_binary_and_carries_the_marker() {
-        let unit = render_unit(Path::new("/home/u/.local/bin/ccs-50%")).unwrap();
+        let unit = SERVICE
+            .render(Path::new("/home/u/.local/bin/ccs-50%"))
+            .unwrap();
         assert_eq!(
             unit.lines()
                 .next(),
@@ -357,8 +507,16 @@ mod tests {
 
     #[test]
     fn a_path_systemd_would_split_is_refused() {
-        assert!(render_unit(Path::new("/home/u/my bin/ccs")).is_err());
-        assert!(render_unit(Path::new("relative/ccs")).is_err());
+        assert!(
+            SERVICE
+                .render(Path::new("/home/u/my bin/ccs"))
+                .is_err()
+        );
+        assert!(
+            SERVICE
+                .render(Path::new("relative/ccs"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -367,7 +525,13 @@ mod tests {
         let marked = temp
             .path()
             .join("marked.service");
-        std::fs::write(&marked, render_unit(Path::new("/opt/ccs")).unwrap()).unwrap();
+        std::fs::write(
+            &marked,
+            SERVICE
+                .render(Path::new("/opt/ccs"))
+                .unwrap(),
+        )
+        .unwrap();
         let hand = temp
             .path()
             .join("hand.service");

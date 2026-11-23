@@ -31,7 +31,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 # Compiled into `install` with include_str!.
-COPY packaging/claude-conversation-search-index.service ./packaging/
+COPY packaging/claude-conversation-search-index.service packaging/claude-conversation-search-index.socket ./packaging/
 
 # Every dependency of the .deb's Depends: line is read off the binaries here
 # rather than written into packaging/control: a glibc floor set too low

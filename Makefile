@@ -50,8 +50,9 @@ linux-arm:
 windows:
 	$(CARGO) build $(RELEASE) --target $(WINDOWS)
 
+# Unstripped, as in release.yml: a strip after the link leaves a stale ad-hoc signature.
 macos:
-	cargo zigbuild $(RELEASE) --target $(MACOS)
+	CARGO_PROFILE_RELEASE_STRIP=false cargo zigbuild $(RELEASE) --target $(MACOS)
 
 check:
 	$(CARGO) check --message-format=short
@@ -69,7 +70,7 @@ dist: $(DIST)
 
 # Grouped target (&:), GNU make >= 4.3: one container pass produces all of
 # these. Older make parses & as another target name and builds a wrong graph.
-$(DIST) &: Containerfile Cargo.toml Cargo.lock $(shell find src -name '*.rs') packaging/$(NAME)-index.service
+$(DIST) &: Containerfile Cargo.toml Cargo.lock $(shell find src -name '*.rs') packaging/$(NAME)-index.service packaging/$(NAME)-index.socket
 	rm -rf dist
 	$(CONTAINER) build -f Containerfile --output type=local,dest=dist .
 
@@ -88,6 +89,7 @@ define build-deb
 	install -D -m 644 -T dist/completions/zsh "$(PKG)/usr/share/zsh/vendor-completions/_$(NAME)"
 	install -D -m 644 -T dist/completions/fish "$(PKG)/usr/share/fish/vendor_completions.d/$(NAME).fish"
 	install -D -m 644 -T packaging/$(NAME)-index.service "$(PKG)/usr/lib/systemd/user/$(NAME)-index.service"
+	install -D -m 644 -T packaging/$(NAME)-index.socket "$(PKG)/usr/lib/systemd/user/$(NAME)-index.socket"
 	install -D -m 644 -T LICENSE "$(PKG)/usr/share/doc/$(NAME)/copyright"
 	install -D -m 644 -T packaging/control "$(PKG)/DEBIAN/control"
 	sed -i -e "s/^Version:.*/Version: $(DEB_VERSION)/" \
@@ -103,10 +105,10 @@ define build-deb
 	done
 endef
 
-$(DEB_AMD64): dist/$(NAME).amd64 dist/glibc-floor.amd64 dist/depends-extra.amd64 $(COMPLETIONS) packaging/control packaging/$(NAME)-index.service LICENSE
+$(DEB_AMD64): dist/$(NAME).amd64 dist/glibc-floor.amd64 dist/depends-extra.amd64 $(COMPLETIONS) packaging/control packaging/$(NAME)-index.service packaging/$(NAME)-index.socket LICENSE
 	$(call build-deb,amd64)
 
-$(DEB_ARM64): dist/$(NAME).arm64 dist/glibc-floor.arm64 dist/depends-extra.arm64 $(COMPLETIONS) packaging/control packaging/$(NAME)-index.service LICENSE
+$(DEB_ARM64): dist/$(NAME).arm64 dist/glibc-floor.arm64 dist/depends-extra.arm64 $(COMPLETIONS) packaging/control packaging/$(NAME)-index.service packaging/$(NAME)-index.socket LICENSE
 	$(call build-deb,arm64)
 
 # Build the AUR source recipe from the working tree: tracked files, committed or

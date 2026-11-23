@@ -36,6 +36,7 @@ package() {
     "$bin" completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/$_pkgname.fish"
     cd "$_pkgname-$pkgver"
     install -Dm644 packaging/$_pkgname-index.service "$pkgdir/usr/lib/systemd/user/$_pkgname-index.service"
+    install -Dm644 packaging/$_pkgname-index.socket "$pkgdir/usr/lib/systemd/user/$_pkgname-index.socket"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

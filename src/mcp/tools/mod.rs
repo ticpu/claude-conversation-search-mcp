@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use tracing::error;
 
 use super::protocol::{tool_err, tool_ok};
