@@ -123,7 +123,7 @@ pub enum CliCommands {
         /// Use project scope instead of user scope
         #[arg(long)]
         project: bool,
-        /// Register only; leave indexing to each command instead of a service
+        /// Register only, leaving indexing to each command, and silence the notice that the service is not running
         #[arg(long)]
         standalone: bool,
     },

@@ -112,7 +112,7 @@ pub fn run_cli(verbose: u8, command: CliCommands) -> Result<()> {
         CliCommands::Install {
             project,
             standalone,
-        } => service::install(project, standalone)?,
+        } => service::install(project, standalone, &index_path)?,
         CliCommands::Uninstall { project } => service::uninstall(project, &index_path)?,
     }
 

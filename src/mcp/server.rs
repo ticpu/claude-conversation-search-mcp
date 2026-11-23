@@ -75,8 +75,8 @@ use tracing::{debug, error};
 
 use super::protocol::{CallToolRequest, tool_err};
 use crate::shared::{
-    self, IndexProgress, LEASE_ACK, SearchEngine, auto_index, get_cache_dir, service_running,
-    service_socket_path,
+    self, IndexProgress, LEASE_ACK, SearchEngine, auto_index, get_cache_dir, get_config,
+    service_notice_off_path, service_running, service_socket_path,
 };
 
 /// An open engine and the metadata mtime its session counts were read at.
@@ -312,6 +312,7 @@ pub struct McpServer {
     background: Background,
     /// Whether the service ran when tools/list last answered; None before any.
     advertised_service: Option<bool>,
+    notice: Option<PendingNotice>,
 }
 
 fn metadata_mtime(cache_dir: &Path) -> Option<SystemTime> {
@@ -334,18 +335,109 @@ fn building_message(done: usize, total: usize) -> String {
     format!("the index is being built ({done}/{total} files), retry shortly")
 }
 
+const NOTICE_INSTRUCTIONS: &str = "The claude-conversation-search index service is not \
+running, so the search index is only updated when a session starts or on reindex, and \
+searches miss what was said since. Tell the user once: `claude-conversation-search install` \
+sets the service up; where a package installed its units, `systemctl --user enable --now \
+claude-conversation-search-index.socket` is enough, and `systemctl --user status \
+claude-conversation-search-index.socket` shows its state. `claude-conversation-search install \
+--standalone`, or `index.service_notice: false` in config.yaml, turns this notice off.";
+
+const NOTICE_REMINDER: &str = "claude-conversation-search: the index service is not running; \
+`claude-conversation-search install` enables it. `install --standalone` or \
+`index.service_notice: false` in config.yaml silences this.";
+
+/// The service notice still to show, decided in `start`.
+struct PendingNotice {
+    runtime_dir: PathBuf,
+    /// No `service-notice-shown` yet: initialize carries the instructions.
+    first_ever: bool,
+}
+
+impl PendingNotice {
+    /// The notice due for the index at `cache_dir`, if any.
+    fn due(runtime_dir: PathBuf, cache_dir: &Path, connected: bool) -> Option<Self> {
+        let applies = runtime_dir
+            .join("systemd")
+            .is_dir()
+            && !connected
+            && !service_running(cache_dir)
+            && !service_notice_off_path(cache_dir).exists();
+        applies.then(|| Self {
+            first_ever: !notice_shown_path(cache_dir).exists(),
+            runtime_dir,
+        })
+    }
+
+    fn login_marker(&self) -> PathBuf {
+        self.runtime_dir
+            .join("claude-conversation-search/service-notice")
+    }
+}
+
+fn notice_shown_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("service-notice-shown")
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Create the marker at `path`; false when it already existed. A marker that
+/// cannot be written is logged and reads as created, so the notice still shows.
+fn claim_marker(path: &Path) -> bool {
+    let created = path
+        .parent()
+        .map_or(Ok(()), create_private_dir)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(drop)
+        });
+    match created {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(e) => {
+            error!("Writing the service notice marker {}: {e}", path.display());
+            true
+        }
+    }
+}
+
 impl McpServer {
     /// Serve the configured index, updating it in the background.
     pub fn new() -> Result<Self> {
         let cache_dir = get_cache_dir()?;
         let job_dir = cache_dir.clone();
-        let endpoint = dirs::runtime_dir().map(|runtime| ServiceEndpoint {
-            socket: service_socket_path(&runtime),
-            ack_timeout: ACK_TIMEOUT,
+        let runtime_dir = dirs::runtime_dir();
+        let endpoint = runtime_dir
+            .as_ref()
+            .map(|runtime| ServiceEndpoint {
+                socket: service_socket_path(runtime),
+                ack_timeout: ACK_TIMEOUT,
+            });
+        let notice_runtime_dir = runtime_dir.filter(|_| {
+            cfg!(target_os = "linux")
+                && get_config()
+                    .index
+                    .service_notice
         });
         Ok(Self::start(
             cache_dir,
             endpoint,
+            notice_runtime_dir,
             Arc::new(move |indexing: &Indexing| {
                 auto_index(&job_dir, &mut |progress| {
                     indexing.report(progress);
@@ -356,9 +448,15 @@ impl McpServer {
     }
 
     /// Serve the index at `cache_dir`, opening it now if it exists, while the
-    /// background task leases the service at `endpoint` or runs `job`. Must
-    /// be called within a tokio runtime.
-    pub(crate) fn start(cache_dir: PathBuf, endpoint: Option<ServiceEndpoint>, job: Job) -> Self {
+    /// background task leases the service at `endpoint` or runs `job`. The
+    /// service notice is considered only with `notice_runtime_dir`. Must be
+    /// called within a tokio runtime.
+    pub(crate) fn start(
+        cache_dir: PathBuf,
+        endpoint: Option<ServiceEndpoint>,
+        notice_runtime_dir: Option<PathBuf>,
+        job: Job,
+    ) -> Self {
         let engine = Arc::new(ArcSwapOption::empty());
         if index_exists(&cache_dir) {
             match LoadedEngine::open(&cache_dir) {
@@ -373,6 +471,9 @@ impl McpServer {
         let connected = endpoint
             .as_ref()
             .and_then(ServiceEndpoint::connect);
+        let notice = notice_runtime_dir.and_then(|runtime_dir| {
+            PendingNotice::due(runtime_dir, &cache_dir, connected.is_some())
+        });
         let background = Background {
             cache_dir: cache_dir.clone(),
             engine: engine.clone(),
@@ -389,7 +490,36 @@ impl McpServer {
             indexing,
             background,
             advertised_service: None,
+            notice,
         }
+    }
+
+    /// The initialize instructions, the first time ever the notice applies.
+    pub(crate) fn take_notice_instructions(&mut self) -> Option<&'static str> {
+        let notice = self
+            .notice
+            .take_if(|notice| notice.first_ever)?;
+        claim_marker(&notice_shown_path(&self.cache_dir));
+        claim_marker(&notice.login_marker());
+        Some(NOTICE_INSTRUCTIONS)
+    }
+
+    /// `result` with the reminder appended when it is this login's first.
+    fn with_notice_reminder(&mut self, mut result: Value) -> Value {
+        let Some(notice) = self
+            .notice
+            .take_if(|notice| !notice.first_ever)
+        else {
+            return result;
+        };
+        if claim_marker(&notice.login_marker())
+            && let Some(content) = result
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+        {
+            content.push(serde_json::json!({"type": "text", "text": NOTICE_REMINDER}));
+        }
+        result
     }
 
     /// On a lost lease, reconnect once in the background, falling back to
@@ -506,7 +636,16 @@ impl McpServer {
         running != advertised
     }
 
+    /// A tool result, error results included, carries the login's reminder;
+    /// a JSON-RPC error does not.
     pub(crate) async fn handle_call_tool(&mut self, params: Value) -> Result<Value> {
+        let result = self
+            .dispatch_tool(params)
+            .await?;
+        Ok(self.with_notice_reminder(result))
+    }
+
+    async fn dispatch_tool(&mut self, params: Value) -> Result<Value> {
         let request: CallToolRequest = serde_json::from_value(params)?;
         debug!("Handling tool call: {}", request.name);
 
@@ -629,6 +768,7 @@ mod tests {
         let mut server = McpServer::start(
             index.clone(),
             None,
+            None,
             Arc::new(move |indexing: &Indexing| {
                 indexing.report(IndexProgress {
                     files_done: 3,
@@ -687,6 +827,7 @@ mod tests {
         let mut server = McpServer::start(
             index,
             None,
+            None,
             Arc::new(move |_: &Indexing| {
                 Ok(gate
                     .lock()
@@ -707,6 +848,7 @@ mod tests {
     async fn server_after_failed_pass(index: PathBuf) -> McpServer {
         let server = McpServer::start(
             index,
+            None,
             None,
             Arc::new(|_: &Indexing| {
                 Err(anyhow::anyhow!("No space left on device").context("committing chunk"))
@@ -770,6 +912,200 @@ mod tests {
     }
 
     #[cfg(unix)]
+    mod notice {
+        use super::*;
+        use crate::test_support::{relative, scratch_dir};
+        use std::os::unix::net::UnixListener;
+        use tempfile::TempDir;
+
+        const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
+        const GET_MESSAGES: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_messages","arguments":{"ids":["x"]}}}"#;
+        const UNKNOWN_TOOL: &str =
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nope"}}"#;
+        const BAD_PARAMS: &str =
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"arguments":{}}}"#;
+
+        /// A runtime dir with a user manager and an empty index, in scratch.
+        struct Login {
+            temp: TempDir,
+            runtime: PathBuf,
+            index: PathBuf,
+        }
+
+        fn login(name: &str) -> Login {
+            let temp = scratch_dir(name);
+            let runtime = temp
+                .path()
+                .join("run");
+            std::fs::create_dir_all(runtime.join("systemd")).unwrap();
+            let index = temp
+                .path()
+                .join("idx");
+            build_index(&index, Vec::new()).unwrap();
+            Login {
+                temp,
+                runtime,
+                index,
+            }
+        }
+
+        impl Login {
+            fn server(&self, endpoint: Option<ServiceEndpoint>) -> McpServer {
+                McpServer::start(
+                    self.index
+                        .clone(),
+                    endpoint,
+                    Some(
+                        self.runtime
+                            .clone(),
+                    ),
+                    Arc::new(|_: &Indexing| Ok(())),
+                )
+            }
+
+            fn login_marker(&self) -> PathBuf {
+                self.runtime
+                    .join("claude-conversation-search/service-notice")
+            }
+
+            fn new_login(&self) {
+                std::fs::remove_file(self.login_marker()).unwrap();
+            }
+        }
+
+        async fn send(server: &mut McpServer, line: &str) -> Value {
+            let out = server
+                .process_line(line)
+                .await
+                .unwrap();
+            serde_json::from_str(
+                out.last()
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+
+        fn reminders(response: &Value) -> usize {
+            response["result"]["content"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no tool result in {response}"))
+                .iter()
+                .filter(|item| item["text"] == NOTICE_REMINDER)
+                .count()
+        }
+
+        /// Nothing in initialize, nothing on tool results, no marker written.
+        async fn assert_quiet(login: &Login, server: &mut McpServer) {
+            let init = send(server, INITIALIZE).await;
+            assert!(init["result"]["instructions"].is_null(), "{init}");
+            assert_eq!(reminders(&send(server, UNKNOWN_TOOL).await), 0);
+            assert_eq!(reminders(&send(server, GET_MESSAGES).await), 0);
+            assert!(!notice_shown_path(&login.index).exists());
+            assert!(
+                !login
+                    .login_marker()
+                    .exists()
+            );
+        }
+
+        #[tokio::test]
+        async fn the_first_time_initialize_carries_the_instructions_once() {
+            let login = login("notice-first");
+            let mut server = login.server(None);
+            let init = send(&mut server, INITIALIZE).await;
+            assert_eq!(init["result"]["instructions"], NOTICE_INSTRUCTIONS);
+            assert!(notice_shown_path(&login.index).exists());
+            assert!(
+                login
+                    .login_marker()
+                    .exists()
+            );
+            assert_eq!(reminders(&send(&mut server, GET_MESSAGES).await), 0);
+
+            // A second session of the same login says nothing.
+            let mut second = login.server(None);
+            let init = send(&mut second, INITIALIZE).await;
+            assert!(init["result"]["instructions"].is_null(), "{init}");
+            assert_eq!(reminders(&send(&mut second, UNKNOWN_TOOL).await), 0);
+            assert_eq!(reminders(&send(&mut second, GET_MESSAGES).await), 0);
+        }
+
+        #[tokio::test]
+        async fn a_new_login_gets_one_reminder_on_its_first_tool_result() {
+            let login = login("notice-login");
+            send(&mut login.server(None), INITIALIZE).await;
+            login.new_login();
+
+            let mut server = login.server(None);
+            let init = send(&mut server, INITIALIZE).await;
+            assert!(init["result"]["instructions"].is_null(), "{init}");
+            let error = send(&mut server, BAD_PARAMS).await;
+            assert!(error["error"].is_object(), "{error}");
+            assert!(
+                !login
+                    .login_marker()
+                    .exists(),
+                "a JSON-RPC error consumes nothing"
+            );
+            let first = send(&mut server, UNKNOWN_TOOL).await;
+            assert_eq!(first["result"]["isError"], true);
+            assert_eq!(reminders(&first), 1);
+            assert_eq!(reminders(&send(&mut server, GET_MESSAGES).await), 0);
+
+            let mut second = login.server(None);
+            send(&mut second, INITIALIZE).await;
+            assert_eq!(reminders(&send(&mut second, GET_MESSAGES).await), 0);
+        }
+
+        #[tokio::test]
+        async fn no_user_manager_no_notice() {
+            let login = login("notice-nosystemd");
+            std::fs::remove_dir(
+                login
+                    .runtime
+                    .join("systemd"),
+            )
+            .unwrap();
+            let mut server = login.server(None);
+            assert_quiet(&login, &mut server).await;
+        }
+
+        #[tokio::test]
+        async fn the_opt_out_marker_silences_it() {
+            let login = login("notice-off");
+            std::fs::write(service_notice_off_path(&login.index), "").unwrap();
+            let mut server = login.server(None);
+            assert_quiet(&login, &mut server).await;
+        }
+
+        #[tokio::test]
+        async fn a_connectable_socket_silences_it() {
+            let login = login("notice-socket");
+            let socket = relative(
+                &login
+                    .temp
+                    .path()
+                    .join("index.sock"),
+            );
+            let _listener = UnixListener::bind(&socket).unwrap();
+            let mut server = login.server(Some(ServiceEndpoint {
+                socket,
+                ack_timeout: Duration::from_millis(50),
+            }));
+            assert_quiet(&login, &mut server).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_service_holding_the_index_silences_it() {
+            let login = login("notice-held");
+            let _service = shared::IndexerLock::try_acquire(&login.index).unwrap();
+            let mut server = login.server(None);
+            assert_quiet(&login, &mut server).await;
+        }
+    }
+
+    #[cfg(unix)]
     mod lease {
         use super::*;
         use crate::test_support::{relative, scratch_dir};
@@ -789,6 +1125,7 @@ mod tests {
                     socket,
                     ack_timeout: Duration::from_millis(200),
                 }),
+                None,
                 Arc::new(move |_: &Indexing| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Ok(())

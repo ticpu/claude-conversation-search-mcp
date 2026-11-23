@@ -21,7 +21,8 @@
 //!
 //! Every wipe of the index directory goes through `clear_index_dir`, which
 //! keeps both lock files: deleting a held lock file lets the next process
-//! create a fresh inode and lock it while the holder still writes.
+//! create a fresh inode and lock it while the holder still writes. It also
+//! keeps `service-notice-off`, a user's choice that a rebuild must not undo.
 
 use anyhow::{Context, Result};
 use fs2::FileExt;
@@ -245,10 +246,19 @@ pub fn service_running(index_path: &Path) -> bool {
     })
 }
 
-/// Empty the index directory, keeping both lock files: a holder keeps its lock
-/// only while the file it locked is the one others open.
+/// The marker that silences the MCP server's notice that the service is not running.
+pub fn service_notice_off_path(index_path: &Path) -> PathBuf {
+    index_path.join("service-notice-off")
+}
+
+/// Empty the index directory, keeping both lock files and the notice opt-out:
+/// a holder keeps its lock only while the file it locked is the one others open.
 pub fn clear_index_dir(index_path: &Path) -> Result<()> {
-    let keep = [index_lock_path(index_path), indexer_lock_path(index_path)];
+    let keep = [
+        index_lock_path(index_path),
+        indexer_lock_path(index_path),
+        service_notice_off_path(index_path),
+    ];
     let entries = std::fs::read_dir(index_path)
         .with_context(|| format!("reading index directory {}", index_path.display()))?;
     for entry in entries {
@@ -317,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn wipe_keeps_lock_files_and_the_held_lock_still_excludes() {
+    fn wipe_keeps_lock_files_and_the_notice_opt_out() {
         let temp = TempDir::new().unwrap();
         let index = temp
             .path()
@@ -328,6 +338,8 @@ mod tests {
             .try_lock_exclusive()
             .unwrap();
         std::fs::write(index.join("meta.json"), "{}").unwrap();
+        std::fs::write(service_notice_off_path(&index), "").unwrap();
+        std::fs::write(index.join("service-notice-shown"), "").unwrap();
         std::fs::create_dir(index.join("segdir")).unwrap();
 
         clear_index_dir(&index).unwrap();
@@ -340,7 +352,7 @@ mod tests {
             })
             .collect();
         left.sort();
-        assert_eq!(left, ["index.lock", "indexer.lock"]);
+        assert_eq!(left, ["index.lock", "indexer.lock", "service-notice-off"]);
         let second = ExclusiveIndexAccess::acquire(&index)
             .err()
             .unwrap();

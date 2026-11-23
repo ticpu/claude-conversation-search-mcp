@@ -44,11 +44,13 @@ use std::path::Path;
 use std::process::Command;
 use tracing::debug;
 
+use crate::shared::service_notice_off_path;
+
 const MCP_NAME: &str = "claude-conversation-search";
 
 /// Register this binary with Claude Code, then set up the index service unless
 /// `standalone` (always standalone off Linux).
-pub fn install(project_scope: bool, standalone: bool) -> Result<()> {
+pub fn install(project_scope: bool, standalone: bool, index_path: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("getting the current executable path")?;
     let exe_path = exe
         .to_str()
@@ -77,11 +79,28 @@ pub fn install(project_scope: bool, standalone: bool) -> Result<()> {
     println!("registered {exe_path} with Claude Code ({scope} scope)");
 
     if standalone {
-        return Ok(());
+        return set_service_notice_off(index_path, true);
     }
     #[cfg(target_os = "linux")]
-    systemd::install(&exe)?;
+    {
+        systemd::install(&exe)?;
+        set_service_notice_off(index_path, false)?;
+    }
     Ok(())
+}
+
+/// Write or remove the marker silencing the MCP server's service notice.
+fn set_service_notice_off(index_path: &Path, off: bool) -> Result<()> {
+    let marker = service_notice_off_path(index_path);
+    let result = if off {
+        std::fs::create_dir_all(index_path).and_then(|()| std::fs::write(&marker, ""))
+    } else {
+        match std::fs::remove_file(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    };
+    result.with_context(|| format!("updating {}", marker.display()))
 }
 
 /// Undo `install`: the MCP registration, then the index service. The index
@@ -280,8 +299,24 @@ mod systemd {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::set_service_notice_off;
     use super::systemd::{MARKER, render_unit, written_by_install};
+    use crate::shared::service_notice_off_path;
     use std::path::Path;
+
+    #[test]
+    fn standalone_silences_the_notice_and_an_install_with_the_service_restores_it() {
+        let temp = crate::test_support::scratch_dir("notice-off");
+        let index = temp
+            .path()
+            .join("idx");
+        set_service_notice_off(&index, true).unwrap();
+        assert!(service_notice_off_path(&index).exists());
+        set_service_notice_off(&index, true).unwrap();
+        set_service_notice_off(&index, false).unwrap();
+        assert!(!service_notice_off_path(&index).exists());
+        set_service_notice_off(&index, false).unwrap();
+    }
 
     const SHIPPED: &str = include_str!("../../packaging/claude-conversation-search-index.service");
 

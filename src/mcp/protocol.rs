@@ -52,6 +52,8 @@ struct InitializeResponse {
     capabilities: ServerCapabilities,
     #[serde(rename = "serverInfo")]
     server_info: ServerInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -129,7 +131,7 @@ pub(crate) fn tool_err(text: impl Into<String>) -> Result<Value> {
 }
 
 impl McpServer {
-    async fn handle_initialize(&self, params: Option<Value>) -> Result<Value> {
+    async fn handle_initialize(&mut self, params: Option<Value>) -> Result<Value> {
         debug!("Handling initialize request: {:?}", params);
 
         let response = InitializeResponse {
@@ -149,6 +151,9 @@ impl McpServer {
                 name: "claude-conversation-search".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
+            instructions: self
+                .take_notice_instructions()
+                .map(str::to_string),
         };
 
         Ok(serde_json::to_value(response)?)
@@ -400,7 +405,8 @@ mod tests {
     async fn reindex_follows_the_index_service() {
         let temp = tempfile::TempDir::new().unwrap();
         let index = index_with(temp.path(), Vec::new());
-        let mut server = McpServer::start(index.clone(), None, Arc::new(|_: &Indexing| Ok(())));
+        let mut server =
+            McpServer::start(index.clone(), None, None, Arc::new(|_: &Indexing| Ok(())));
         let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
 
         let out = server
@@ -439,7 +445,8 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let first = write_session(temp.path(), "sess-a");
         let index = index_with(temp.path(), vec![first]);
-        let mut server = McpServer::start(index.clone(), None, Arc::new(|_: &Indexing| Ok(())));
+        let mut server =
+            McpServer::start(index.clone(), None, None, Arc::new(|_: &Indexing| Ok(())));
 
         // Another process indexes a new session; mtime granularity needs a tick.
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -479,6 +486,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let mut server = McpServer::start(
             index_with(temp.path(), Vec::new()),
+            None,
             None,
             Arc::new(|_: &Indexing| Ok(())),
         );

@@ -13,10 +13,17 @@ pub struct IndexConfig {
     pub enable_tagging: bool,
     pub cache_dir: Option<PathBuf>,
     pub claude_dir: Option<PathBuf>,
+    /// Whether the MCP server tells the user that the index service is not running.
+    #[serde(default = "IndexConfig::default_service_notice")]
+    pub service_notice: bool,
 }
 
 impl IndexConfig {
     fn default_auto_index() -> bool {
+        true
+    }
+
+    fn default_service_notice() -> bool {
         true
     }
 
@@ -37,6 +44,7 @@ impl Default for IndexConfig {
             enable_tagging: true,
             cache_dir: None,
             claude_dir: None,
+            service_notice: Self::default_service_notice(),
         }
     }
 }
@@ -199,4 +207,24 @@ pub fn init_config() -> Result<()> {
 /// the unit tests.
 pub fn get_config() -> &'static Config {
     CONFIG.get_or_init(Config::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_service_notice_is_on_unless_the_config_turns_it_off() {
+        let absent: Config = serde_yaml::from_str("index: {}").unwrap();
+        assert!(
+            absent
+                .index
+                .service_notice
+        );
+        let off: Config = serde_yaml::from_str("index:\n  service_notice: false\n").unwrap();
+        assert!(
+            !off.index
+                .service_notice
+        );
+    }
 }
