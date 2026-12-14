@@ -1260,3 +1260,107 @@ fn get_messages_by_a_leaf_uuid_returns_the_message_not_its_summary() {
     assert_eq!(found[0].message_type, MessageType::Assistant);
     assert_eq!(found[0].content, "m message 1");
 }
+
+/// Timestamps of every message of `session`, in sequence order.
+fn session_dates(index_path: &Path, session: &str) -> Vec<String> {
+    SearchEngine::new(index_path, HashMap::new())
+        .unwrap()
+        .get_session_messages(session)
+        .unwrap()
+        .iter()
+        .map(|m| {
+            m.timestamp
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        })
+        .collect()
+}
+
+/// An index written by tantivy 0.22, read as is and again once 0.27 merged it
+/// with a segment of its own. `docs` of `padding` bytes set the block count,
+/// which decides whether the merge stacks whole blocks or copies documents.
+fn assert_dates_survive_a_merge(docs: usize, padding: usize) {
+    let tmp = TempDir::new().unwrap();
+    let session = "d0d0d0d0-1111-2222-3333-444444444444";
+    let date = "2026-03-01T10:00:00.123Z";
+
+    let (schema, _) = SearchIndexer::build_schema();
+    let old_schema: tantivy_0_22::schema::Schema =
+        serde_json::from_value(serde_json::to_value(&schema).unwrap()).unwrap();
+    let old_index = tantivy_0_22::Index::create_in_dir(tmp.path(), old_schema.clone()).unwrap();
+    let mut old_writer: tantivy_0_22::IndexWriter = old_index
+        .writer_with_num_threads(1, 50_000_000)
+        .unwrap();
+    for i in 0..docs {
+        let doc = serde_json::json!({
+            "uuid": format!("old-{i:04}"),
+            "session_id": session,
+            "content": "x".repeat(padding),
+            "message_type": MessageType::User.to_string(),
+            "timestamp": date,
+            "sequence_num": i,
+            "source_file": "old.jsonl",
+        });
+        old_writer
+            .add_document(
+                tantivy_0_22::TantivyDocument::parse_json(&old_schema, &doc.to_string()).unwrap(),
+            )
+            .unwrap();
+    }
+    old_writer
+        .commit()
+        .unwrap();
+    drop(old_writer);
+    assert_eq!(
+        session_dates(tmp.path(), session),
+        vec![date; docs],
+        "before any merge"
+    );
+
+    let mut indexer = SearchIndexer::open(tmp.path()).unwrap();
+    indexer
+        .index_conversations(
+            vec![
+                EntryBuilder::new("new-uuid", session)
+                    .sequence_num(docs)
+                    .timestamp(
+                        date.parse()
+                            .unwrap(),
+                    )
+                    .build(),
+            ],
+            "old.jsonl",
+        )
+        .unwrap();
+    indexer
+        .commit()
+        .unwrap();
+    drop(indexer);
+
+    let index = Index::open_in_dir(tmp.path()).unwrap();
+    let segments = index
+        .searchable_segment_ids()
+        .unwrap();
+    assert_eq!(segments.len(), 2);
+    let mut writer: tantivy::IndexWriter = index
+        .writer(50_000_000)
+        .unwrap();
+    writer
+        .merge(&segments)
+        .wait()
+        .unwrap();
+    assert_eq!(
+        session_dates(tmp.path(), session),
+        vec![date; docs + 1],
+        "after the merge"
+    );
+}
+
+#[test]
+fn dates_of_an_old_index_survive_a_merge_of_whole_blocks() {
+    assert_dates_survive_a_merge(40, 8_000);
+}
+
+#[test]
+fn dates_of_an_old_index_survive_a_merge_of_single_documents() {
+    assert_dates_survive_a_merge(3, 10);
+}

@@ -34,6 +34,21 @@ fn doc_str_list(doc: &TantivyDocument, field: Field) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Raw stored dates below this are microseconds: 1973 as nanoseconds, the year 5138
+/// as microseconds.
+const MIN_NANOSECOND_DATE: i64 = 100_000_000_000_000_000;
+
+/// A date from the doc store. A tantivy merge copies old microsecond blocks
+/// verbatim into a store marked as nanoseconds, so one segment can mix both.
+fn stored_date(dt: tantivy::DateTime) -> DateTime<Utc> {
+    let raw = dt.into_timestamp_nanos();
+    if raw < MIN_NANOSECOND_DATE {
+        DateTime::from_timestamp_micros(raw).unwrap_or_else(|| DateTime::from_timestamp_nanos(raw))
+    } else {
+        DateTime::from_timestamp_nanos(raw)
+    }
+}
+
 impl SearchEngine {
     pub(super) fn doc_to_result(&self, doc: &TantivyDocument) -> Result<SearchResult> {
         let uuid = doc_str(
@@ -70,9 +85,7 @@ impl SearchEngine {
                     .timestamp_field,
             )
             .and_then(|v| v.as_datetime())
-            .map(|dt| {
-                DateTime::from_timestamp_millis(dt.into_timestamp_millis()).unwrap_or_else(Utc::now)
-            })
+            .map(stored_date)
             .unwrap_or_else(Utc::now);
 
         let stored_type = doc_str_opt(

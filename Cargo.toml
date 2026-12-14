@@ -37,6 +37,9 @@ tempfile = "3"
 shlex = "2"
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
 
+[dev-dependencies]
+tantivy_0_22 = { package = "tantivy", version = "0.22" }
+
 [target.'cfg(unix)'.dependencies]
 exec = "0.3"
 nix = { version = "0.32", features = ["term"] }
