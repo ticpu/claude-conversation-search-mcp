@@ -1,7 +1,7 @@
 # Maintainer: Jérôme Poulin <jeromepoulin@gmail.com>
 pkgname=claude-conversation-search-bin
 _pkgname=claude-conversation-search
-pkgver=1.7.0
+pkgver=0
 pkgrel=1
 pkgdesc="CLI + MCP tool for searching Claude Code conversation history with Tantivy/BM25"
 arch=('x86_64' 'aarch64')
@@ -18,11 +18,11 @@ source_x86_64=("$_pkgname-$pkgver-x86_64::$url/releases/download/v$pkgver/$_pkgn
                "$_pkgname-$pkgver-x86_64.asc::$url/releases/download/v$pkgver/$_pkgname-linux-x86_64.asc")
 source_aarch64=("$_pkgname-$pkgver-aarch64::$url/releases/download/v$pkgver/$_pkgname-linux-aarch64"
                 "$_pkgname-$pkgver-aarch64.asc::$url/releases/download/v$pkgver/$_pkgname-linux-aarch64.asc")
-sha256sums=('d9fd2bf3ddf0347f58da61526a7e953a252b6e00f42e9bb2750bca54108c978d'
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000'
             'SKIP')
-sha256sums_x86_64=('027cc37d88d252bf199c9b4589cd7f2a435cba0ffdd73361248086dfd3f5f775'
+sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000'
                    'SKIP')
-sha256sums_aarch64=('72d6c0098f7476fe14b99c6993e80786a91fcd2b60f630f26801387523090d5d'
+sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000'
                     'SKIP')
 
 package() {
