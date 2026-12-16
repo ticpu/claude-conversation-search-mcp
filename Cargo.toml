@@ -46,7 +46,7 @@ exec = "0.3"
 nix = { version = "0.32", features = ["term", "poll"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-notify = "8.2"
+notify = "9.0"
 sd-notify = "0.5"
 
 [target.'cfg(unix)'.dev-dependencies]

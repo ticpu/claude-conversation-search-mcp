@@ -539,6 +539,14 @@ fn flush_due(
     })
 }
 
+/// Whether the watcher only failed to read the paths `err` names.
+fn is_unreadable_path(err: &notify::Error) -> bool {
+    matches!(&err.kind, notify::ErrorKind::Io(e) if e.kind() == ErrorKind::PermissionDenied)
+        && !err
+            .paths
+            .is_empty()
+}
+
 /// Contention that outlasted the retries is a `ConfigError` when another
 /// `index watch` holds the index: a restart would only collide again.
 fn another_service_is_a_config_error(err: anyhow::Error, index_path: &Path) -> anyhow::Error {
@@ -752,6 +760,11 @@ impl IndexWatch {
                      changes are no longer seen",
                 );
             }
+            // The watcher goes on without that directory, and a restart would hit it again.
+            Err(e) if is_unreadable_path(&e) => {
+                error!("Not watching an unreadable path: {e}");
+                return Ok(());
+            }
             Err(e) => return Err(e).context("the file watcher failed"),
         };
         if event.need_rescan() {
@@ -836,6 +849,7 @@ mod tests {
     use super::*;
     use notify::event::Flag;
     use std::io::Write;
+    use std::os::unix::fs::DirBuilderExt;
     use tempfile::TempDir;
 
     const FAST: Timing = Timing {
@@ -1114,6 +1128,37 @@ mod tests {
             .join("gone");
         std::fs::rename(&moved, &gone).unwrap();
         step_until(&mut env.watch, &moved.join("sub/s.jsonl"), None);
+    }
+
+    #[test]
+    fn an_unreadable_directory_does_not_end_the_service() {
+        let mut env = env();
+        let locked = env
+            .projects
+            .join("locked");
+        std::fs::DirBuilder::new()
+            .mode(0o000)
+            .create(&locked)
+            .unwrap();
+        step_for(&mut env.watch, Duration::from_millis(500));
+
+        let transcript = env
+            .projects
+            .join("s.jsonl");
+        append_line(&transcript, 0);
+        step_until(&mut env.watch, &transcript, Some(1));
+        std::fs::remove_dir(&locked).unwrap();
+    }
+
+    #[test]
+    fn a_watcher_error_naming_no_path_ends_the_service() {
+        let mut env = env();
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        assert!(
+            env.watch
+                .handle_event(Err(notify::Error::io(denied)))
+                .is_err()
+        );
     }
 
     #[test]
