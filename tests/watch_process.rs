@@ -203,7 +203,13 @@ fn replacing_the_binary_exits_with_the_status_the_unit_restarts_on() {
         .join("bin");
     std::fs::create_dir(&bin_dir).unwrap();
     let bin = bin_dir.join("claude-conversation-search");
-    std::fs::copy(BIN, &bin).unwrap();
+    // fs::copy would open bin for writing here, and a child another test forks
+    // meanwhile inherits that descriptor: running bin then fails with ETXTBSY.
+    let copied = Command::new("cp")
+        .args([Path::new(BIN), &bin])
+        .status()
+        .unwrap();
+    assert!(copied.success(), "cp: {copied}");
     let first = sandbox.write_transcript("first", "zebracorn");
     let mut watch = sandbox.spawn_watch(&bin, "watch.log");
     sandbox.wait_indexed(&first, &mut watch);
