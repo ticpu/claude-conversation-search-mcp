@@ -68,12 +68,11 @@ Claude Code stores conversations as JSONL files in `~/.claude/projects/`. This t
 
 ### Debian / Ubuntu
 
-Packages for amd64 and arm64 are served from [apt.ticpu.net](https://apt.ticpu.net). This is a single portable binary, so the `generic` suite works on any Debian or Ubuntu — the per-codename suites (bookworm, trixie, noble, resolute) carry the same packages.
+Packages for amd64 and arm64 are served from [apt.ticpu.net](https://apt.ticpu.net). The keyring package also writes the apt source, for Debian bookworm and trixie and Ubuntu noble and resolute. On another release, install the `.deb` from the [releases page](https://github.com/ticpu/claude-conversation-search-mcp/releases/latest).
 
 ```bash
 curl -fsSLO https://apt.ticpu.net/ticpu-archive-keyring.deb
 sudo dpkg -i ticpu-archive-keyring.deb
-echo 'deb [signed-by=/usr/share/keyrings/ticpu-archive-keyring.gpg] https://apt.ticpu.net generic main' | sudo tee /etc/apt/sources.list.d/ticpu.list
 sudo apt update && sudo apt install claude-conversation-search
 ```
 
